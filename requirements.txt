@@ -1,0 +1,11 @@
+folium==0.15.1
+geopandas==1.0.1
+matplotlib==3.8.2
+numpy==1.26.4
+osmnx
+flask
+requests
+xarray
+rioxarray
+h5netcdf
+planetary-computer

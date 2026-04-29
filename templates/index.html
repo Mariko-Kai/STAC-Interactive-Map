@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Интерактивная карта (STAC & Flask)</title>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <!-- Leaflet CSS -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <!-- Chart.js -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+    
+    <style>
+        body { padding: 0; margin: 0; font-family: Arial, sans-serif; }
+        #map { width: 100vw; height: 100vh; }
+        
+        .control-panel {
+            position: absolute; 
+            bottom: 30px; left: 80px; 
+            z-index: 9999; 
+            background: white; 
+            padding: 15px; 
+            border-radius: 8px; 
+            box-shadow: 0 2px 5px rgba(0,0,0,0.3);
+            font-family: Arial, sans-serif;
+            width: 380px;
+            max-height: 80vh;
+            overflow-y: auto;
+        }
+        .form-group { margin-bottom: 10px; }
+        .form-group label { font-size: 12px; font-weight: bold; display: block; margin-bottom: 3px; }
+        .form-group select, .form-group input, .form-group button { 
+            width: 100%; padding: 6px; border-radius: 4px; border: 1px solid #ccc; box-sizing: border-box;
+        }
+        .btn-action {
+            background-color: #4CAF50; color: white; border: none; cursor: pointer; font-weight: bold; border-radius: 4px; transition: background 0.2s;
+        }
+        .btn-action:hover { background-color: #45a049; }
+        .btn-action:disabled { background-color: #cccccc; cursor: not-allowed; }
+        
+        .btn-danger {
+            background-color: #f44336; color: white; border: none; cursor: pointer; font-weight: bold; border-radius: 4px; transition: background 0.2s;
+        }
+        .btn-danger:hover { background-color: #d32f2f; }
+        
+        .btn-secondary {
+            background-color: #9e9e9e; color: white; border: none; cursor: pointer; font-weight: bold; border-radius: 4px; transition: background 0.2s;
+        }
+        .btn-secondary:hover { background-color: #757575; }
+
+        .temporal-hint {
+            font-size: 11px; color: #888; margin-top: 2px; font-style: italic;
+        }
+        .render-badge {
+            display: inline-block; font-size: 10px; padding: 1px 5px; border-radius: 3px; margin-left: 4px;
+            vertical-align: middle; font-weight: normal;
+        }
+        .render-badge-mosaic   { background: #e3f2fd; color: #1565c0; }
+        .render-badge-overlay  { background: #fce4ec; color: #c62828; }
+        .render-badge-static   { background: #e8f5e9; color: #2e7d32; }
+        
+        /* Modal for Custom Bands */
+        .modal {
+            display: none; position: fixed; z-index: 10000; left: 0; top: 0; width: 100%; height: 100%;
+            background-color: rgba(0,0,0,0.5);
+        }
+        .modal-content {
+            background-color: white; margin: 10% auto; padding: 20px; border-radius: 8px; width: 320px;
+        }
+        
+        .dynamic-panel {
+            position: absolute;
+            bottom: 30px; right: 20px;
+            z-index: 9999;
+            background: rgba(255, 255, 255, 0.85);
+            padding: 10px;
+            border-radius: 8px;
+            box-shadow: 0 2px 5px rgba(0,0,0,0.3);
+            font-family: monospace;
+            font-size: 12px;
+            pointer-events: none;
+            width: 300px;
+        }
+        .band-btn {
+            padding: 5px 10px;
+            margin: 2px;
+            border: 1px solid #ccc;
+            border-radius: 4px;
+            cursor: pointer;
+            background: #eee;
+            font-weight: bold;
+            font-size: 12px;
+            transition: background 0.2s;
+        }
+        .band-btn-red { background: #ffcccc; border-color: #ff0000; color: #990000; }
+        .band-btn-green { background: #ccffcc; border-color: #00ff00; color: #006600; }
+        .band-btn-blue { background: #ccccff; border-color: #0000ff; color: #000099; }
+        
+        /* Timeseries floating panel */
+        .ts-panel {
+            display: none;
+            position: absolute;
+            top: 20px; right: 20px;
+            z-index: 9999;
+            background: white;
+            padding: 15px;
+            border-radius: 8px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.3);
+            width: 480px;
+            max-height: 85vh;
+            overflow-y: auto;
+        }
+        .ts-form-row {
+            display: flex; gap: 8px; margin-bottom: 10px; align-items: flex-end;
+        }
+        .ts-form-row .ts-field { flex: 1; }
+        .ts-form-row .ts-field label { font-size: 11px; font-weight: bold; display: block; margin-bottom: 2px; }
+        .ts-form-row .ts-field input,
+        .ts-form-row .ts-field select {
+            width: 100%; padding: 5px; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box;
+        }
+        .ts-chart-container { margin-top: 15px; position: relative; height: 300px; }
+        
+        /* Toggle switch */
+        .toggle-row {
+            display: flex; align-items: center; gap: 8px; margin-bottom: 10px;
+        }
+        .activity-bar {
+            position: absolute; top: 50%; left: 15px; transform: translateY(-50%);
+            width: 56px; background: rgba(33, 33, 33, 0.9); backdrop-filter: blur(10px);
+            border-radius: 12px; box-shadow: 0 8px 32px rgba(0,0,0,0.3);
+            z-index: 10000; display: flex; flex-direction: column; align-items: center; padding: 15px 0; gap: 20px;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+        }
+        .activity-icon {
+            font-size: 26px; cursor: pointer; opacity: 0.5; transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+            filter: grayscale(1);
+        }
+        .activity-icon:hover { opacity: 0.8; transform: scale(1.15); filter: grayscale(0.5); }
+        .activity-icon.active { opacity: 1; filter: grayscale(0); transform: scale(1.1); }
+        
+        .panel-header {
+            cursor: grab; background: rgba(245, 245, 245, 0.9); padding: 12px 18px; margin: -15px -15px 15px -15px;
+            border-top-left-radius: 12px; border-top-right-radius: 12px;
+            display: flex; justify-content: space-between; align-items: center; 
+            font-weight: 600; font-size: 14px; color: #333;
+            border-bottom: 1px solid rgba(0, 0, 0, 0.05);
+            user-select: none;
+        }
+        .panel-header:active { cursor: grabbing; }
+        .panel-close { 
+            cursor: pointer; color: #999; font-size: 18px; width: 24px; height: 24px; 
+            display: flex; align-items: center; justify-content: center;
+            border-radius: 50%; transition: all 0.2s;
+        }
+        .panel-close:hover { background: rgba(244, 67, 54, 0.1); color: #f44336; }
+
+        .control-panel, .ts-panel {
+            background: rgba(255, 255, 255, 0.95);
+            backdrop-filter: blur(15px);
+            border-radius: 12px;
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            box-shadow: 0 10px 40px rgba(0,0,0,0.15);
+            transition: opacity 0.3s ease, transform 0.3s ease;
+        }
+
+        .btn-action {
+            background: linear-gradient(135deg, #4CAF50 0%, #45a049 100%);
+            box-shadow: 0 4px 12px rgba(76, 175, 80, 0.2);
+            border-radius: 6px;
+            border: none;
+            color: white;
+            padding: 10px;
+            font-weight: 600;
+            letter-spacing: 0.5px;
+            transition: all 0.3s;
+        }
+        .btn-action:hover {
+            transform: translateY(-1px);
+            box-shadow: 0 6px 16px rgba(76, 175, 80, 0.3);
+            background: linear-gradient(135deg, #5dbb61 0%, #4CAF50 100%);
+        }
+        .btn-action:active { transform: translateY(0); }
+        .toggle-label { font-size: 12px; }
+        .toggle-switch {
+            position: relative; width: 36px; height: 20px; cursor: pointer;
+        }
+        .toggle-switch input { display: none; }
+        .toggle-slider {
+            position: absolute; top: 0; left: 0; right: 0; bottom: 0;
+            background: #ccc; border-radius: 20px; transition: 0.3s;
+        }
+        .toggle-slider:before {
+            content: ""; position: absolute; height: 14px; width: 14px; left: 3px; bottom: 3px;
+            background: white; border-radius: 50%; transition: 0.3s;
+        }
+        .toggle-switch input:checked + .toggle-slider { background: #4CAF50; }
+        .toggle-switch input:checked + .toggle-slider:before { transform: translateX(16px); }
+    </style>
+</head>
+<body>
+
+<div class="activity-bar">
+    <div class="activity-icon active" id="iconStac" title="Настройки STAC">🛰️</div>
+    <div class="activity-icon" id="iconTs" title="Временной ряд">📈</div>
+</div>
+
+<div id="map"></div>
+
+<!-- Панель динамической информации -->
+<div id="dynamicInfoPanel" class="dynamic-panel">
+    <b>Координаты:</b> <span id="cursorCoords">-</span><br><br>
+    <b>Снимки (даты покрытия):</b><br>
+    <div id="actualDatesList" style="color: #444; margin-top: 5px;">Нет данных</div>
+</div>
+
+<div class="control-panel" id="controlPanel">
+    <div class="panel-header" id="controlPanelHeader">
+        <span>STAC Спутниковые Данные</span>
+        <span class="panel-close" id="closeControlPanel">✖</span>
+    </div>
+    
+    <!-- Переключатель видимости слоя -->
+    <div class="toggle-row">
+        <label class="toggle-switch">
+            <input type="checkbox" id="overlayToggle" checked>
+            <span class="toggle-slider"></span>
+        </label>
+        <span class="toggle-label">Показать слой данных</span>
+    </div>
+    
+    <!-- Переключатель мозаики -->
+    <div class="toggle-row" id="mosaicToggleRow">
+        <label class="toggle-switch">
+            <input type="checkbox" id="mosaicToggle">
+            <span class="toggle-slider"></span>
+        </label>
+        <span class="toggle-label">Композиция слоев (за период)</span>
+    </div>
+    
+    <div class="form-group">
+        <label>Коллекция:</label>
+        <select id="collectionSelect"></select>
+    </div>
+    
+    <div class="form-group">
+        <label>Слои/Каналы:</label>
+        <select id="presetSelect"></select>
+    </div>
+    
+    <div class="form-group" id="customBandsBtnContainer" style="display: none;">
+        <button id="btnCustomBands">Настроить каналы (RGB)</button>
+    </div>
+
+    <div class="form-group" id="cloudCoverGroup" style="display: none;">
+        <label>Макс. облачность: <span id="cloudCoverValue">30</span>%</label>
+        <input type="range" id="cloudCoverInput" min="0" max="100" value="30" step="1">
+    </div>
+
+    <div class="form-group" id="dateGroup">
+        <label>Период поиска:</label>
+        <div style="display: flex; gap: 5px; margin-bottom: 5px;">
+            <input type="date" id="searchDateFrom" title="Начало">
+            <input type="date" id="searchDateTo" title="Конец">
+        </div>
+        <button id="btnSearchDates" class="btn-action" style="padding: 6px;">Найти доступные даты</button>
+        <div id="temporalHint" class="temporal-hint"></div>
+    </div>
+    
+    <div class="form-group" id="availableDatesGroup" style="display: none;">
+        <label>Доступные снимки:</label>
+        <select id="availableDatesSelect"></select>
+    </div>
+    
+    <div class="form-group" style="display: flex; gap: 10px; align-items: center;">
+        <button id="btnRefresh" style="width: 50%;">Обновить зону</button>
+        <label style="font-size: 11px; display: flex; align-items: center; gap: 5px;">
+            <input type="checkbox" id="autoSaveToggle" style="width: auto;">
+            Авто-сохранение
+        </label>
+    </div>
+    
+    <hr style="margin: 10px 0; border: none; border-top: 1px solid #ddd;">
+    
+    <div class="form-group">
+        <button id="btnTimeseries" class="btn-action" style="padding: 8px;">Временной ряд (по точке)</button>
+    </div>
+    
+    <div style="display: flex; justify-content: space-between; font-size: 12px; color: #666;">
+        <span id="loadingLabel">Ожидание...</span>
+        <span id="cacheSizeLabel">Кэш: 0МБ</span>
+    </div>
+</div>
+
+<!-- Модальное окно выбора каналов -->
+<div id="customBandsModal" class="modal">
+    <div class="modal-content">
+        <h4 id="modalTitle">Выбор каналов (От 1 до 3)</h4>
+        <p style="font-size: 12px; color: #666;">Выберите порядок: Красный (R), Зеленый (G), Синий (B)</p>
+        <div class="band-checkboxes" id="bandList"></div>
+        <p id="customBandWarning" style="color: red; font-size: 12px; display: none;">Выберите от 1 до 3 каналов!</p>
+        
+        <div style="display: flex; gap: 8px; margin-top: 15px;">
+            <button id="btnApplyCustomBands" class="btn-action" style="flex: 1; padding: 8px;">Применить</button>
+            <button id="btnClearCustomBands" class="btn-danger" style="flex: 1; padding: 8px;">Очистить</button>
+            <button id="btnCloseCustomBands" class="btn-secondary" style="flex: 1; padding: 8px;">Отмена</button>
+        </div>
+    </div>
+</div>
+
+<!-- Модальное окно временного ряда -->
+<div id="timeseriesPanel" class="ts-panel">
+    <div class="panel-header" id="tsPanelHeader">
+        <span>Временной ряд загрязнений</span>
+        <span class="panel-close" id="closeTsPanel">✖</span>
+    </div>
+    
+    <div class="ts-form-row">
+        <div class="ts-field">
+            <label>Точка (ЛКМ по карте):</label>
+            <input type="text" id="tsPointInput" readonly placeholder="Кликните по карте...">
+        </div>
+    </div>
+    
+    <div class="ts-form-row">
+        <div class="ts-field">
+            <label>Показатель:</label>
+            <select id="tsProductSelect">
+                <option value="L2__NO2___">NO₂ (Диоксид Азота)</option>
+                <option value="L2__CO____">CO (Угарный газ)</option>
+                <option value="L2__O3____">O₃ (Озон)</option>
+            </select>
+        </div>
+    </div>
+    
+    <div class="ts-form-row">
+        <div class="ts-field">
+            <label>Начало:</label>
+            <input type="date" id="tsDateFrom">
+        </div>
+        <div class="ts-field">
+            <label>Конец:</label>
+            <input type="date" id="tsDateTo">
+        </div>
+    </div>
+    
+    <div style="display: flex; gap: 8px;">
+        <button id="btnBuildTimeseries" class="btn-action" style="flex: 2; padding: 8px;">Построить</button>
+        <button id="btnCloseTimeseries" class="btn-secondary" style="flex: 1; padding: 8px; display: none;">Закрыть</button>
+    </div>
+    
+    <div id="tsStatus" style="font-size: 12px; color: #888; margin-top: 8px;"></div>
+    
+    <div class="ts-chart-container">
+        <canvas id="tsChart"></canvas>
+    </div>
+</div>
+
+<script>
+    window.INITIAL_BBOX = {{ initial_bbox | tojson }};
+</script>
+
+<!-- Leaflet JS -->
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<!-- Главный скрипт карты -->
+<script src="{{ url_for('static', filename='js/map.js') }}"></script>
+
+</body>
+</html>
