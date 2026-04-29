@@ -355,12 +355,32 @@ class InteractiveMapBuilder(BaseMapBuilder):
                 presetSelect.innerHTML = '';
                 const sat = satSelect.value;
                 const presets = SATELLITES[sat].presets;
-                for (let p in presets) {{
+                
+                const keys = Object.keys(presets);
+                let trueColorKey = null;
+                let others = [];
+                
+                keys.forEach(key => {{
+                    const p = presets[key];
+                    if (key === 'true_color' || p.name.toLowerCase().includes('true color')) {{
+                        trueColorKey = key;
+                    }} else {{
+                        others.push(key);
+                    }}
+                }});
+                
+                others.sort((a, b) => presets[a].name.localeCompare(presets[b].name));
+                
+                const sortedKeys = [];
+                if (trueColorKey) sortedKeys.push(trueColorKey);
+                sortedKeys.push(...others);
+                
+                sortedKeys.forEach(key => {{
                     let opt = document.createElement('option');
-                    opt.value = p;
-                    opt.innerHTML = presets[p].name;
+                    opt.value = key;
+                    opt.innerHTML = presets[key].name;
                     presetSelect.appendChild(opt);
-                }}
+                }});
             }}
             
             function updateDateOptions() {{

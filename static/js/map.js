@@ -25,6 +25,9 @@ const labelsLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/light_only_la
 const CACHE_NAME = 'stac-mosaics-cache';
 const MAX_CACHE_SIZE = 300 * 1024 * 1024;
 const cacheSizeLabel = document.getElementById('cacheSizeLabel');
+const loadingLabel = document.getElementById('loadingLabel');
+const cursorCoords = document.getElementById('cursorCoords');
+const actualDatesList = document.getElementById('actualDatesList');
 
 async function updateCacheSizeLabel() {
     let reg = JSON.parse(localStorage.getItem('stac_cache_reg') || '[]');
@@ -135,12 +138,44 @@ function onCollectionChange() {
     if (!currentCollection) return;
     
     presetSelect.innerHTML = '';
-    for (let key in currentCollection.presets) {
+    
+    // Сортировка пресетов: True Color -> Алфавитный порядок -> Custom Channels
+    const keys = Object.keys(currentCollection.presets);
+    let trueColorKey = null;
+    let customKey = null;
+    let others = [];
+    
+    keys.forEach(key => {
+        const p = currentCollection.presets[key];
+        // Ищем True Color по ключу или названию
+        if (key === 'true_color' || p.name.toLowerCase().includes('true color')) {
+            trueColorKey = key;
+        } 
+        // Ищем Custom по ключу или параметру 'custom'
+        else if (key === 'custom' || p.params === 'custom') {
+            customKey = key;
+        } 
+        else {
+            others.push(key);
+        }
+    });
+    
+    // Сортируем остальные по алфавиту (названию)
+    others.sort((a, b) => {
+        return currentCollection.presets[a].name.localeCompare(currentCollection.presets[b].name);
+    });
+    
+    const sortedKeys = [];
+    if (trueColorKey) sortedKeys.push(trueColorKey);
+    sortedKeys.push(...others);
+    if (customKey) sortedKeys.push(customKey);
+    
+    sortedKeys.forEach(key => {
         let opt = document.createElement('option');
         opt.value = key;
         opt.innerHTML = currentCollection.presets[key].name;
         presetSelect.appendChild(opt);
-    }
+    });
     
     const t = currentCollection.temporal;
     if (t && t[0]) {

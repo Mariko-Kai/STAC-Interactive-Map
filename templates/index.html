@@ -211,7 +211,13 @@
 <div id="dynamicInfoPanel" class="dynamic-panel">
     <b>Координаты:</b> <span id="cursorCoords">-</span><br><br>
     <b>Снимки (даты покрытия):</b><br>
-    <div id="actualDatesList" style="color: #444; margin-top: 5px;">Нет данных</div>
+    <div id="actualDatesList" style="color: #444; margin-top: 5px; margin-bottom: 10px;">Нет данных</div>
+    
+    <hr style="margin: 8px 0; border: none; border-top: 1px solid #ddd;">
+    <div style="display: flex; justify-content: space-between; font-size: 11px; color: #555;">
+        <span id="loadingLabel">Ожидание...</span>
+        <span id="cacheSizeLabel">Кэш: 0МБ</span>
+    </div>
 </div>
 
 <div class="control-panel" id="controlPanel">
@@ -286,10 +292,7 @@
         <button id="btnTimeseries" class="btn-action" style="padding: 8px;">Временной ряд (по точке)</button>
     </div>
     
-    <div style="display: flex; justify-content: space-between; font-size: 12px; color: #666;">
-        <span id="loadingLabel">Ожидание...</span>
-        <span id="cacheSizeLabel">Кэш: 0МБ</span>
-    </div>
+
 </div>
 
 <!-- Модальное окно выбора каналов -->
