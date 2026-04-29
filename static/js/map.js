@@ -449,7 +449,15 @@ document.getElementById("btnApplyCustomBands").addEventListener('click', () => {
     for (let band in bandStates) { if (bandStates[band]===1) r=band; if (bandStates[band]===2) g=band; if (bandStates[band]===3) bl=band; }
     let sel = [];
     if (r) sel.push(`assets=${r}`); if (g) sel.push(`assets=${g}`); if (bl) sel.push(`assets=${bl}`);
-    customParams = sel.length === 0 ? "" : sel.join('&') + "&color_formula=" + encodeURIComponent("gamma RGB 3.2, saturation 1.5, sigmoidal RGB 15 0.35");
+    
+    if (sel.length === 3) {
+        customParams = sel.join('&') + "&color_formula=" + encodeURIComponent("gamma RGB 3.2, saturation 1.5, sigmoidal RGB 15 0.35");
+    } else if (sel.length > 0) {
+        customParams = sel.join('&') + "&rescale=0,7000";
+    } else {
+        customParams = "";
+    }
+    
     warning.style.display = "none"; modal.style.display = "none"; renderSelectedDate();
 });
 
