@@ -289,10 +289,8 @@
     <hr style="margin: 10px 0; border: none; border-top: 1px solid #ddd;">
     
     <div class="form-group">
-        <button id="btnTimeseries" class="btn-action" style="padding: 8px;">Временной ряд (по точке)</button>
+        <button id="btnTimeseries" class="btn-action" style="padding: 8px;">Временной ряд загрязнений</button>
     </div>
-    
-
 </div>
 
 <!-- Модальное окно выбора каналов -->
@@ -318,10 +316,39 @@
         <span class="panel-close" id="closeTsPanel">✖</span>
     </div>
     
-    <div class="ts-form-row">
+    <!-- Переключатель режима: точка / bbox -->
+    <div class="ts-form-row" style="margin-bottom: 12px;">
+        <div style="display: flex; width: 100%; gap: 6px;">
+            <button id="tsModePointBtn" class="btn-action" style="flex: 1; padding: 6px; font-size: 11px; background: #4CAF50; border: none; font-weight: bold; height: 32px; display: flex; align-items: center; justify-content: center; gap: 4px;">📍 По точке</button>
+            <button id="tsModeBboxBtn" class="btn-secondary" style="flex: 1; padding: 6px; font-size: 11px; background: #9e9e9e; border: none; font-weight: bold; height: 32px; display: flex; align-items: center; justify-content: center; gap: 4px;">🟩 По зоне (BBox)</button>
+        </div>
+    </div>
+    
+    <div id="tsPointRow" class="ts-form-row">
         <div class="ts-field">
             <label>Точка (ЛКМ по карте):</label>
             <input type="text" id="tsPointInput" readonly placeholder="Кликните по карте...">
+        </div>
+    </div>
+    
+    <div id="tsBboxRow" class="ts-form-row" style="display: none;">
+        <div class="ts-field">
+            <label>Выбранная зона (BBox):</label>
+            <div style="display: flex; gap: 5px;">
+                <input type="text" id="tsBboxInput" readonly placeholder="Зажмите Shift и выделите область..." style="flex: 1;">
+                <button id="btnSelectZone" class="btn-secondary" style="width: auto; padding: 5px 10px; font-size: 11px; white-space: nowrap; height: 28px;">Выбрать зону</button>
+            </div>
+        </div>
+    </div>
+    
+    <div id="tsAggRow" class="ts-form-row" style="display: none;">
+        <div class="ts-field">
+            <label>Метод агрегации зоны:</label>
+            <select id="tsAggSelect">
+                <option value="mean">Среднее значение (Mean)</option>
+                <option value="max">Максимальное значение (Max)</option>
+                <option value="p90">90-й перцентиль (P90)</option>
+            </select>
         </div>
     </div>
     
@@ -356,6 +383,12 @@
     
     <div class="ts-chart-container">
         <canvas id="tsChart"></canvas>
+    </div>
+    
+    <!-- Кнопки экспорта графика и данных -->
+    <div id="tsExportRow" style="display: none; gap: 8px; margin-top: 12px;">
+        <button id="btnDownloadCSV" class="btn-secondary" style="flex: 1; padding: 8px; font-size: 11px; font-weight: bold; background: #1565c0; border: none; color: white; border-radius: 6px; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 5px; box-shadow: 0 2px 4px rgba(0,0,0,0.15);">📥 Скачать CSV</button>
+        <button id="btnDownloadPNG" class="btn-secondary" style="flex: 1; padding: 8px; font-size: 11px; font-weight: bold; background: #1565c0; border: none; color: white; border-radius: 6px; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 5px; box-shadow: 0 2px 4px rgba(0,0,0,0.15);">🖼️ Скачать График</button>
     </div>
 </div>
 

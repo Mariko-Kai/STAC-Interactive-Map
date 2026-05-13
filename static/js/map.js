@@ -511,8 +511,136 @@ map.on('click', (e) => {
     tsStatus.style.color = "green";
 });
 
+// Переменные для управления выделением в map.js
+let selectionRect = null;
+let startLatLng = null;
+let isSelecting = false;
+let zoneSelectActive = false;
+let tsMode = 'point'; // 'point' или 'bbox'
+
+// Кнопка активации режима выделения и поле BBox
+const btnSelectZone = document.getElementById('btnSelectZone');
+const tsBboxInput = document.getElementById('tsBboxInput');
+
+// DOM элементы для управления вкладками/режимами
+const tsModePointBtn = document.getElementById('tsModePointBtn');
+const tsModeBboxBtn = document.getElementById('tsModeBboxBtn');
+const tsPointRow = document.getElementById('tsPointRow');
+const tsBboxRow = document.getElementById('tsBboxRow');
+const tsAggRow = document.getElementById('tsAggRow');
+const tsAggSelect = document.getElementById('tsAggSelect');
+
+if (tsModePointBtn && tsModeBboxBtn) {
+    tsModePointBtn.addEventListener('click', () => {
+        tsMode = 'point';
+        tsModePointBtn.style.background = '#4CAF50';
+        tsModeBboxBtn.style.background = '#9e9e9e';
+        tsPointRow.style.display = 'block';
+        tsBboxRow.style.display = 'none';
+        tsAggRow.style.display = 'none';
+        tsStatus.innerHTML = "Кликните по карте для выбора точки (ЛКМ)";
+        tsStatus.style.color = "#1565c0";
+        tsPickMode = true;
+        if (selectionRect) { map.removeLayer(selectionRect); selectionRect = null; }
+        if (tsBboxInput) tsBboxInput.value = "";
+    });
+
+    tsModeBboxBtn.addEventListener('click', () => {
+        tsMode = 'bbox';
+        tsModeBboxBtn.style.background = '#4CAF50';
+        tsModePointBtn.style.background = '#9e9e9e';
+        tsPointRow.style.display = 'none';
+        tsBboxRow.style.display = 'block';
+        tsAggRow.style.display = 'block';
+        tsStatus.innerHTML = "Зажмите Shift и выделите область на карте, либо нажмите 'Выбрать зону'";
+        tsStatus.style.color = "#1565c0";
+        tsPickMode = false;
+        if (tsMarker) { map.removeLayer(tsMarker); tsMarker = null; }
+        tsPointInput.value = "";
+        tsSelectedPoint = null;
+    });
+}
+
+if (btnSelectZone) {
+    btnSelectZone.addEventListener('click', (e) => {
+        e.preventDefault();
+        zoneSelectActive = !zoneSelectActive;
+        if (zoneSelectActive) {
+            btnSelectZone.style.background = '#e53935';
+            btnSelectZone.innerHTML = "Выделение...";
+            tsStatus.innerHTML = "Зажмите левую кнопку мыши и тяните для выделения области";
+            tsStatus.style.color = "#1565c0";
+            map.dragging.disable();
+        } else {
+            btnSelectZone.style.background = '#9e9e9e';
+            btnSelectZone.innerHTML = "Выбрать зону";
+            map.dragging.enable();
+        }
+    });
+}
+
+// Логика выделения
+map.on('mousedown', (e) => {
+    // Включаем режим, если зажат Shift или активирована кнопка выделения зоны
+    if (e.originalEvent.shiftKey || zoneSelectActive) {
+        isSelecting = true;
+        startLatLng = e.latlng;
+        
+        // Отключаем стандартное перемещение карты, чтобы оно не мешало
+        map.dragging.disable();
+        
+        if (selectionRect) map.removeLayer(selectionRect);
+        
+        selectionRect = L.rectangle([startLatLng, startLatLng], {
+            color: "#4CAF50",
+            weight: 2,
+            fillOpacity: 0.2,
+            dashArray: '5, 5'
+        }).addTo(map);
+    }
+});
+
+map.on('mousemove', (e) => {
+    if (isSelecting && selectionRect) {
+        const currentLatLng = e.latlng;
+        selectionRect.setBounds(L.latLngBounds(startLatLng, currentLatLng));
+    }
+});
+
+map.on('mouseup', (e) => {
+    if (isSelecting) {
+        isSelecting = false;
+        map.dragging.enable();
+        
+        const bounds = selectionRect.getBounds();
+        const west = bounds.getWest().toFixed(5);
+        const south = bounds.getSouth().toFixed(5);
+        const east = bounds.getEast().toFixed(5);
+        const north = bounds.getNorth().toFixed(5);
+        
+        // Формируем BBox массив для ваших API-запросов
+        const bboxArray = [parseFloat(west), parseFloat(south), parseFloat(east), parseFloat(north)];
+        if (tsBboxInput) tsBboxInput.value = bboxArray.join(', ');
+        
+        console.log("Выбранная зона BBox:", bboxArray);
+        
+        if (zoneSelectActive) {
+            zoneSelectActive = false;
+            btnSelectZone.style.background = '#9e9e9e';
+            btnSelectZone.innerHTML = "Выбрать зону";
+            tsStatus.innerHTML = "Зона выбрана. Нажмите 'Построить график'.";
+            tsStatus.style.color = "green";
+        }
+    }
+});
+
+
 btnBuildTs.addEventListener('click', async () => {
-    if (!tsSelectedPoint) { tsStatus.innerHTML = "Сначала выберите точку на карте (ЛКМ)"; tsStatus.style.color = "red"; return; }
+    if (tsMode === 'point') {
+        if (!tsSelectedPoint) { tsStatus.innerHTML = "Сначала выберите точку на карте (ЛКМ)"; tsStatus.style.color = "red"; return; }
+    } else {
+        if (!tsBboxInput || !tsBboxInput.value) { tsStatus.innerHTML = "Сначала выделите зону на карте (Shift + Drag)"; tsStatus.style.color = "red"; return; }
+    }
     if (!tsDateFrom.value || !tsDateTo.value) { tsStatus.innerHTML = "Укажите период"; tsStatus.style.color = "red"; return; }
     
     const product = tsProductSelect.value;
@@ -523,7 +651,14 @@ btnBuildTs.addEventListener('click', async () => {
     btnBuildTs.disabled = true;
     
     try {
-        const url = `/api/timeseries?lat=${tsSelectedPoint.lat}&lng=${tsSelectedPoint.lng}&date_from=${tsDateFrom.value}&date_to=${tsDateTo.value}&product=${product}`;
+        let url = `/api/timeseries?date_from=${tsDateFrom.value}&date_to=${tsDateTo.value}&product=${product}`;
+        if (tsMode === 'point') {
+            url += `&lat=${tsSelectedPoint.lat}&lng=${tsSelectedPoint.lng}`;
+        } else {
+            const bboxVal = tsBboxInput.value.replace(/\s+/g, '');
+            url += `&bbox=${bboxVal}&agg_method=${tsAggSelect.value}`;
+        }
+        
         const res = await fetch(url);
         const data = await res.json();
         
@@ -545,7 +680,7 @@ btnBuildTs.addEventListener('click', async () => {
             data: {
                 labels: data.points.map(p => p.date),
                 datasets: [{
-                    label: productLabel,
+                    label: productLabel + (tsMode === 'bbox' ? ` (${tsAggSelect.value})` : ''),
                     data: data.points.map(p => p.value),
                     borderColor: lineColor,
                     backgroundColor: lineColor + '20',
@@ -564,12 +699,78 @@ btnBuildTs.addEventListener('click', async () => {
                 }
             }
         });
+        // Сохраняем полученные данные во временную переменную и показываем блок экспорта
+        currentTimeseriesData = data;
+        const tsExportRow = document.getElementById('tsExportRow');
+        if (tsExportRow) tsExportRow.style.display = 'flex';
+        
     } catch (e) {
         tsStatus.innerHTML = `Ошибка сети: ${e.message}`;
         tsStatus.style.color = "red";
+        const tsExportRow = document.getElementById('tsExportRow');
+        if (tsExportRow) tsExportRow.style.display = 'none';
     }
     btnBuildTs.disabled = false;
 });
+
+// Переменная для хранения последних данных временного ряда
+let currentTimeseriesData = null;
+
+const btnDownloadCSV = document.getElementById('btnDownloadCSV');
+const btnDownloadPNG = document.getElementById('btnDownloadPNG');
+
+if (btnDownloadCSV) {
+    btnDownloadCSV.addEventListener('click', () => {
+        if (!currentTimeseriesData || !currentTimeseriesData.points || !currentTimeseriesData.points.length) return;
+        
+        let csvRows = [];
+        const unit = currentTimeseriesData.product_info ? currentTimeseriesData.product_info.unit : 'mol/m²';
+        csvRows.push(`Date,Value (${unit})`);
+        
+        currentTimeseriesData.points.forEach(p => {
+            csvRows.push(`${p.date},${p.value}`);
+        });
+        
+        const csvString = "\uFEFF" + csvRows.join("\n"); // Добавляем UTF-8 BOM для корректного отображения кириллицы в Excel
+        const blob = new Blob([csvString], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        
+        const link = document.createElement("a");
+        link.href = url;
+        const filename = `timeseries_${tsProductSelect.value}_${tsMode}.csv`;
+        link.setAttribute("download", filename);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(url);
+    });
+}
+
+if (btnDownloadPNG) {
+    btnDownloadPNG.addEventListener('click', () => {
+        const canvas = document.getElementById('tsChart');
+        if (!canvas) return;
+        
+        // Создаем временный холст для наложения белой подложки (чтобы график не сливался с черным фоном просмотра)
+        const tempCanvas = document.createElement('canvas');
+        tempCanvas.width = canvas.width;
+        tempCanvas.height = canvas.height;
+        const ctx = tempCanvas.getContext('2d');
+        
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, tempCanvas.width, tempCanvas.height);
+        ctx.drawImage(canvas, 0, 0);
+        
+        const url = tempCanvas.toDataURL('image/png');
+        const link = document.createElement("a");
+        link.href = url;
+        const filename = `timeseries_chart_${tsProductSelect.value}_${tsMode}.png`;
+        link.setAttribute("download", filename);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+    });
+}
 
 // ========== Инициализация ==========
 async function initCatalog() {
