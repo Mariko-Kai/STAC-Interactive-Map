@@ -4,15 +4,15 @@
 
 ## Tech Stack
 
-- **Backend**: Python 3.10+, Flask
+- **Backend**: Python 3.12+, Flask
 - **Frontend**: HTML5, Vanilla CSS, JavaScript (ES6+), Leaflet.js, Chart.js
 - **Data APIs**: Microsoft Planetary Computer (STAC API), TiTiler (Mosaic API)
-- **Analysis Libraries**: Xarray, Rioxarray, Matplotlib, Geopandas
+- **Analysis Libraries**: Xarray, h5netcdf, Matplotlib
 
 ## Getting Started
 
 ### 1. Prerequisites
-Ensure you have Python 3.10 or higher installed on your system.
+Ensure you have Python 3.12 or higher installed on your system. The pinned versions in `requirements.txt` are tested on Python 3.14.
 
 It is highly recommended to use a virtual environment:
 ```bash

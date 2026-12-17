@@ -48,6 +48,9 @@
         }
         .btn-secondary:hover { background-color: #757575; }
 
+        .catalog-description {
+            font-size: 11px; color: #555; margin-top: 4px; line-height: 1.35;
+        }
         .temporal-hint {
             font-size: 11px; color: #888; margin-top: 2px; font-style: italic;
         }
@@ -68,9 +71,14 @@
             background-color: white; margin: 10% auto; padding: 20px; border-radius: 8px; width: 320px;
         }
         
+        .leaflet-bottom.leaflet-left .leaflet-control-attribution {
+            max-width: calc(100vw - 360px);
+            white-space: normal;
+            font-size: 10px;
+        }
         .dynamic-panel {
             position: absolute;
-            bottom: 30px; right: 20px;
+            bottom: 10px; right: 10px;
             z-index: 9999;
             background: rgba(255, 255, 255, 0.85);
             padding: 10px;
@@ -212,6 +220,7 @@
     <b>Координаты:</b> <span id="cursorCoords">-</span><br><br>
     <b>Снимки (даты покрытия):</b><br>
     <div id="actualDatesList" style="color: #444; margin-top: 5px; margin-bottom: 10px;">Нет данных</div>
+    <div id="zoomHint" style="display: none; color: #8a5a00; background: #fff4e0; border-radius: 4px; padding: 4px 6px; margin-bottom: 8px; font-size: 11px;"></div>
     
     <hr style="margin: 8px 0; border: none; border-top: 1px solid #ddd;">
     <div style="display: flex; justify-content: space-between; font-size: 11px; color: #555;">
@@ -245,13 +254,15 @@
     </div>
     
     <div class="form-group">
-        <label>Коллекция:</label>
+        <label>Данные:</label>
         <select id="collectionSelect"></select>
+        <div id="collectionDescription" class="catalog-description"></div>
     </div>
     
     <div class="form-group">
-        <label>Слои/Каналы:</label>
+        <label>Вид:</label>
         <select id="presetSelect"></select>
+        <div id="presetDescription" class="catalog-description"></div>
     </div>
     
     <div class="form-group" id="customBandsBtnContainer" style="display: none;">
@@ -355,11 +366,7 @@
     <div class="ts-form-row">
         <div class="ts-field">
             <label>Показатель:</label>
-            <select id="tsProductSelect">
-                <option value="L2__NO2___">NO₂ (Диоксид Азота)</option>
-                <option value="L2__CO____">CO (Угарный газ)</option>
-                <option value="L2__O3____">O₃ (Озон)</option>
-            </select>
+            <select id="tsProductSelect"></select>
         </div>
     </div>
     

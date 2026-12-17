@@ -1,16 +1,13 @@
-import pystac_client
-import planetary_computer as pc
-import xarray as xr
 import io
-import numpy as np
 import matplotlib
 matplotlib.use('Agg') # Исправление ошибки Tkinter в многопоточной среде Flask
 import matplotlib.pyplot as plt
-from matplotlib.colors import Normalize
 
 from datetime import datetime, timedelta
 
-def generate_netcdf_overlay(date_str, product, bbox, collection="sentinel-5p-l2-netcdf"):
+from s5p import S5P_COLLECTION, get_product, open_catalog, prefer_nrti, read_swath
+
+def generate_netcdf_overlay(date_str, product, bbox, collection=S5P_COLLECTION):
     """Универсальный рендерер для NetCDF-коллекций (Sentinel-5P и др.)
     
     Args:
@@ -27,13 +24,10 @@ def generate_netcdf_overlay(date_str, product, bbox, collection="sentinel-5p-l2-
     start_date = (target_date - timedelta(days=7)).strftime("%Y-%m-%d")
     end_date = (target_date + timedelta(days=7)).strftime("%Y-%m-%d")
     
-    catalog = pystac_client.Client.open(
-        "https://planetarycomputer.microsoft.com/api/stac/v1",
-        modifier=pc.sign_inplace,
-    )
+    catalog = open_catalog()
     
     query_params = {}
-    if collection == "sentinel-5p-l2-netcdf" and product:
+    if collection == S5P_COLLECTION and product:
         query_params = {"s5p:product_type": {"eq": product}}
     
     search = catalog.search(
@@ -43,7 +37,7 @@ def generate_netcdf_overlay(date_str, product, bbox, collection="sentinel-5p-l2-
         query=query_params if query_params else None
     )
     
-    items = list(search.items())
+    items = prefer_nrti(list(search.items()))
     if not items:
         return None, "No data found for this date range and region."
         
@@ -55,39 +49,16 @@ def generate_netcdf_overlay(date_str, product, bbox, collection="sentinel-5p-l2-
     items.sort(key=time_diff)
     item = items[0]
     
-    # Extract asset key based on product
-    asset_map = {
-        "L2__NO2___": "no2",
-        "L2__CO____": "co",
-        "L2__O3____": "o3"
-    }
-    asset_key = asset_map.get(product, "no2")
+    product_info = get_product(product)
+    asset_key = product_info["asset"]
     
     if asset_key not in item.assets:
         return None, f"Asset '{asset_key}' not found in item. Available: {list(item.assets.keys())}"
         
-    url = item.assets[asset_key].href
-    
     try:
-        # Открываем NetCDF напрямую через xarray
-        ds = xr.open_dataset(url, engine='h5netcdf', group='PRODUCT')
-        
-        # The variables are usually named same as asset key or specific names
-        var_map = {
-            "L2__NO2___": "nitrogendioxide_tropospheric_column",
-            "L2__CO____": "carbonmonoxide_total_column",
-            "L2__O3____": "ozone_total_vertical_column"
-        }
-        var_name = var_map.get(product)
-        
-        # Extract DataArray
-        da = ds[var_name].isel(time=0)
-            
         # We need to grid it or plot it as a scatter/pcolormesh because Sentinel-5P is swath data
         # To generate an image overlay, the simplest way is to plot it using matplotlib without axes
-        lon = ds['longitude'].isel(time=0).values
-        lat = ds['latitude'].isel(time=0).values
-        val = da.values
+        lon, lat, val = read_swath(item, asset_key, product_info["variable"])
         
         # Create a matplotlib figure to render the swath data into an image
         fig, ax = plt.subplots(figsize=(8, 8), dpi=100)
@@ -98,14 +69,7 @@ def generate_netcdf_overlay(date_str, product, bbox, collection="sentinel-5p-l2-
         ax.set_xlim(bbox[0], bbox[2])
         ax.set_ylim(bbox[1], bbox[3])
         
-        # Use appropriate color maps
-        cmap_map = {
-            "L2__NO2___": "magma",
-            "L2__CO____": "magma",
-            "L2__O3____": "viridis"
-        }
-        
-        mesh = ax.pcolormesh(lon, lat, val, cmap=cmap_map.get(product, "magma"), shading='auto', alpha=0.6)
+        ax.pcolormesh(lon, lat, val, cmap=product_info["cmap"], shading='auto', alpha=0.6)
         
         # Save to PNG in memory
         buf = io.BytesIO()
@@ -117,6 +81,3 @@ def generate_netcdf_overlay(date_str, product, bbox, collection="sentinel-5p-l2-
             
     except Exception as e:
         return None, str(e)
-
-# Обратная совместимость
-generate_s5p_overlay = generate_netcdf_overlay

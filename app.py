@@ -3,6 +3,7 @@ import os
 
 import sys
 import logging
+from datetime import datetime
 
 # Настройка логирования в файл
 logging.basicConfig(
@@ -19,8 +20,10 @@ sys.path.append(os.path.join(os.path.dirname(__file__), 'src'))
 from netcdf_processor import generate_netcdf_overlay
 from downloader import save_layer_data
 from satellite_catalog import get_catalog
+from s5p import DEFAULT_PRODUCT, S5P_COLLECTION
 
 app = Flask(__name__)
+app.json.sort_keys = False
 
 @app.route('/api/catalog')
 def api_catalog():
@@ -37,10 +40,14 @@ def api_render_netcdf():
     date_str = request.args.get('date')
     product = request.args.get('product')
     bbox_str = request.args.get('bbox')
-    collection = request.args.get('collection', 'sentinel-5p-l2-netcdf')
+    collection = request.args.get('collection', S5P_COLLECTION)
     
     if not all([date_str, product, bbox_str]):
         return jsonify({"error": "Missing parameters"}), 400
+    try:
+        datetime.strptime(date_str, "%Y-%m-%d")
+    except ValueError:
+        return jsonify({"error": "Parameter 'date' must be YYYY-MM-DD"}), 400
         
     try:
         bbox = [float(x) for x in bbox_str.split(',')]
@@ -64,7 +71,7 @@ def api_timeseries():
     bbox_str = request.args.get('bbox')
     date_from = request.args.get('date_from')
     date_to = request.args.get('date_to')
-    product = request.args.get('product', 'L2__NO2___')
+    product = request.args.get('product', DEFAULT_PRODUCT)
     agg_method = request.args.get('agg_method', 'mean')
     
     if not date_from or not date_to:
@@ -99,18 +106,10 @@ def api_timeseries():
                 "value": round(float(v), 10) if v is not None else 0.0
             })
             
-        # Маппинг продуктов для labels
-        PRODUCT_LABELS = {
-            "L2__NO2___": "NO₂ (тропосферный)",
-            "L2__CO____": "CO (общий столб)",
-            "L2__O3____": "O₃ (общий столб)"
-        }
-        label = PRODUCT_LABELS.get(product, product)
-        
         result = {
             "points": points,
             "product_info": {
-                "label": label,
+                "label": analyzer.label,
                 "unit": raw_result.get("unit", "mol/m²")
             },
             "count": len(points)
@@ -141,11 +140,6 @@ def api_timeseries():
     except Exception as e:
         app.logger.exception("Timeseries Exception")
         return jsonify({"error": str(e)}), 500
-
-# Обратная совместимость: старый эндпоинт
-@app.route('/api/render_s5p')
-def api_render_s5p():
-    return api_render_netcdf()
 
 @app.route('/api/download')
 def api_download():

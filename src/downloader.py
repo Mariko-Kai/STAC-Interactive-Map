@@ -1,8 +1,8 @@
-import pystac_client
-import planetary_computer as pc
 import requests
 import os
-import shutil
+
+from netcdf_processor import generate_netcdf_overlay
+from s5p import S5P_COLLECTION
 
 def save_layer_data(sat, date_str, bbox, product, searchid=None, params=None, save_dir="data/saved_layers"):
     target_dir = os.path.join(save_dir, date_str)
@@ -10,9 +10,8 @@ def save_layer_data(sat, date_str, bbox, product, searchid=None, params=None, sa
     
     bbox_str = f"{bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}"
     
-    if sat == 'sentinel-5p-l2-netcdf':
+    if sat == S5P_COLLECTION:
         # Для S5P мы рендерим локально, поэтому обратимся к нашему же эндпоинту (или просто вызовем функцию)
-        from netcdf_processor import generate_netcdf_overlay
         img_buf, err = generate_netcdf_overlay(date_str, product, bbox)
         if err or img_buf is None:
             return False, str(err), ""

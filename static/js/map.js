@@ -2,11 +2,12 @@
 const initialBbox = window.INITIAL_BBOX;
 const centerLat = (initialBbox[1] + initialBbox[3]) / 2;
 const centerLon = (initialBbox[0] + initialBbox[2]) / 2;
-const map = L.map('map').setView([centerLat, centerLon], 11);
+const map = L.map('map', { attributionControl: false }).setView([centerLat, centerLon], 11);
+L.control.attribution({ prefix: false, position: 'bottomleft' }).addTo(map);
 
 // Базовый слой (без подписей)
-L.tileLayer('https://{s}.basemaps.cartocdn.com/light_nolabels/{z}/{x}/{y}{r}.png', {
-    attribution: '&copy; OpenStreetMap &copy; CARTO', subdomains: 'abcd', maxZoom: 20
+L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}', {
+    attribution: 'Tiles &copy; Esri &mdash; Esri, HERE, Garmin, &copy; OpenStreetMap contributors', maxNativeZoom: 16, maxZoom: 20
 }).addTo(map);
 
 // Pane для подписей (поверх спутника), увеличенный шрифт через CSS transform
@@ -15,9 +16,15 @@ map.getPane('labels').style.zIndex = 450;
 map.getPane('labels').style.pointerEvents = 'none';
 
 // Используем Stamen/Stadia для крупных подписей, или применяем CSS масштаб
-const labelsLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png', {
-    pane: 'labels', subdomains: 'abcd', maxZoom: 20
+const labelsLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}', {
+    pane: 'labels', maxNativeZoom: 16, maxZoom: 20
 }).addTo(map);
+
+L.control.scale({ imperial: false, maxWidth: 200, position: 'topleft' }).addTo(map);
+
+const overviewLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+    attribution: 'Обзор: &copy; Esri, Maxar, Earthstar Geographics', maxNativeZoom: 19, maxZoom: 20, zIndex: 2
+});
 
 
 
@@ -43,12 +50,25 @@ async function manageCacheSize(url, newSize, cache) {
     updateCacheSizeLabel();
 }
 
+function openTileCache() {
+    if (!window.caches) return Promise.reject(new Error("Cache API unavailable"));
+    return caches.open(CACHE_NAME);
+}
+
+function loadTileDirect(tile, url, done) {
+    tile.onload = () => done(null, tile);
+    tile.onerror = () => done(new Error("Tile load failed"), tile);
+    tile.src = url;
+}
+
 L.TileLayer.Cached = L.TileLayer.extend({
     createTile: function(coords, done) {
         var tile = document.createElement('img');
+        tile.alt = '';
         var url = this.getTileUrl(coords);
         if (!url) { setTimeout(() => done(null, tile), 0); return tile; }
-        caches.open(CACHE_NAME).then(async (cache) => {
+        openTileCache().catch(() => null).then(async (cache) => {
+            if (!cache) { loadTileDirect(tile, url, done); return; }
             try {
                 const r = await cache.match(url);
                 if (r) { tile.src = URL.createObjectURL(await r.blob()); done(null, tile); return; }
@@ -65,8 +85,42 @@ L.TileLayer.Cached = L.TileLayer.extend({
 });
 
 const cachedLayer = new L.TileLayer.Cached('', {
-    attr: "Microsoft Planetary Computer", overlay: true, minZoom: 6, maxNativeZoom: 14
+    attr: "Microsoft Planetary Computer", overlay: true, minZoom: 6, maxNativeZoom: 14, zIndex: 3
 }).addTo(map);
+
+const zoomHint = document.getElementById('zoomHint');
+const collectionDescription = document.getElementById('collectionDescription');
+const presetDescription = document.getElementById('presetDescription');
+
+function collectionMinZoom(col) {
+    if (!col || col.render_type === 'server_overlay') return 0;
+    const p = col.presets[presetSelect.value];
+    if (p && p.min_zoom !== undefined) return p.min_zoom;
+    return col.min_zoom || 0;
+}
+
+function applyCollectionZoom(col) {
+    const minZoom = collectionMinZoom(col);
+    cachedLayer.options.minNativeZoom = minZoom;
+    cachedLayer.options.minZoom = Math.max(minZoom - 1, 0);
+}
+
+function updateZoomCoverage() {
+    const col = currentCollection;
+    const minZoom = collectionMinZoom(col);
+    const visibleFrom = Math.max(minZoom - 1, 0);
+    const showOverview = overlayVisible && minZoom > 0 && map.getZoom() < visibleFrom;
+    if (showOverview) {
+        if (!map.hasLayer(overviewLayer)) overviewLayer.addTo(map);
+        zoomHint.innerHTML = `Сейчас обзорный слой Esri. Снимки ${col.name} видны с масштаба ${visibleFrom}, текущий ${map.getZoom()}.`;
+        zoomHint.style.display = 'block';
+    } else {
+        if (map.hasLayer(overviewLayer)) map.removeLayer(overviewLayer);
+        zoomHint.style.display = 'none';
+    }
+}
+
+map.on('zoomend', updateZoomCoverage);
 
 let netcdfOverlay = null;
 let overlayVisible = true;
@@ -108,15 +162,17 @@ overlayToggle.addEventListener('change', () => {
     } else {
         renderSelectedDate();
     }
+    updateZoomCoverage();
 });
 
 const mosaicToggle = document.getElementById('mosaicToggle');
+
+function compositeActive() {
+    return mosaicToggle.checked && !!currentCollection && currentCollection.render_type === 'mosaic_tiles';
+}
+
 mosaicToggle.addEventListener('change', () => {
-    if (mosaicToggle.checked) {
-        availableDatesSelect.disabled = true;
-    } else {
-        availableDatesSelect.disabled = false;
-    }
+    availableDatesSelect.disabled = compositeActive();
     clearAllCaches();
     renderSelectedDate();
 });
@@ -124,71 +180,54 @@ mosaicToggle.addEventListener('change', () => {
 // ========== Заполнение коллекций (без категорий) ==========
 function populateCollections() {
     collectionSelect.innerHTML = '';
-    CATALOG.collections.forEach(col => {
-        let opt = document.createElement('option');
-        opt.value = col.id;
-        opt.innerHTML = `${col.name} [${col.render_label}]`;
-        collectionSelect.appendChild(opt);
+    const groups = new Map((CATALOG.categories || []).map(c => [c.id, c.name]));
+    groups.forEach((name, id) => {
+        const cols = CATALOG.collections.filter(col => col.category === id);
+        if (!cols.length) return;
+        const group = document.createElement('optgroup');
+        group.label = name;
+        cols.forEach(col => {
+            const opt = document.createElement('option');
+            opt.value = col.id;
+            opt.textContent = col.name;
+            group.appendChild(opt);
+        });
+        collectionSelect.appendChild(group);
     });
+    populateTimeseriesProducts();
     onCollectionChange();
 }
 
 function onCollectionChange() {
     currentCollection = CATALOG.collections.find(c => c.id === collectionSelect.value);
     if (!currentCollection) return;
+    applyCollectionZoom(currentCollection);
+    updateZoomCoverage();
     
     presetSelect.innerHTML = '';
     
-    // Сортировка пресетов: True Color -> Алфавитный порядок -> Custom Channels
-    const keys = Object.keys(currentCollection.presets);
-    let trueColorKey = null;
-    let customKey = null;
-    let others = [];
-    
-    keys.forEach(key => {
-        const p = currentCollection.presets[key];
-        // Ищем True Color по ключу или названию
-        if (key === 'true_color' || p.name.toLowerCase().includes('true color')) {
-            trueColorKey = key;
-        } 
-        // Ищем Custom по ключу или параметру 'custom'
-        else if (key === 'custom' || p.params === 'custom') {
-            customKey = key;
-        } 
-        else {
-            others.push(key);
-        }
-    });
-    
-    // Сортируем остальные по алфавиту (названию)
-    others.sort((a, b) => {
-        return currentCollection.presets[a].name.localeCompare(currentCollection.presets[b].name);
-    });
-    
-    const sortedKeys = [];
-    if (trueColorKey) sortedKeys.push(trueColorKey);
-    sortedKeys.push(...others);
-    if (customKey) sortedKeys.push(customKey);
-    
-    sortedKeys.forEach(key => {
+    Object.keys(currentCollection.presets).forEach(key => {
         let opt = document.createElement('option');
         opt.value = key;
-        opt.innerHTML = currentCollection.presets[key].name;
+        opt.textContent = currentCollection.presets[key].name;
         presetSelect.appendChild(opt);
     });
+    collectionDescription.textContent = currentCollection.description || '';
     
     const t = currentCollection.temporal;
     if (t && t[0]) {
         const from = t[0].substring(0, 10);
         const to = t[1] ? t[1].substring(0, 10) : 'сейчас';
         temporalHint.innerHTML = `Доступно: ${from} — ${to}`;
+        fitSearchRangeToCollection(from, t[1] ? to : null);
     } else { temporalHint.innerHTML = ''; }
     
     cloudCoverGroup.style.display = currentCollection.cloud_filter ? 'block' : 'none';
     dateGroup.style.display = currentCollection.date_required === false ? 'none' : 'block';
     
     const mosaicRow = document.getElementById('mosaicToggleRow');
-    if (mosaicRow) mosaicRow.style.display = currentCollection.render_type === 'static_raster' ? 'none' : 'flex';
+    if (mosaicRow) mosaicRow.style.display = currentCollection.render_type === 'mosaic_tiles' ? 'flex' : 'none';
+    availableDatesSelect.disabled = compositeActive();
 
     availableDatesGroup.style.display = 'none';
     availableDatesSelect.innerHTML = '';
@@ -200,9 +239,26 @@ function onCollectionChange() {
     customParams = "";
 }
 
+function fitSearchRangeToCollection(availableFrom, availableTo) {
+    const todayStr = new Date().toISOString().split('T')[0];
+    const end = availableTo || todayStr;
+    if (searchDateFrom.value <= end && searchDateTo.value >= availableFrom) return;
+    searchDateTo.value = end;
+    if (availableTo) {
+        searchDateFrom.value = availableFrom;
+        return;
+    }
+    const startDate = new Date(end);
+    startDate.setDate(startDate.getDate() - 30);
+    searchDateFrom.value = startDate.toISOString().split('T')[0];
+}
+
 function checkCustomBands() {
     if (!currentCollection) return;
     const p = currentCollection.presets[presetSelect.value];
+    presetDescription.textContent = (p && p.description) || '';
+    applyCollectionZoom(currentCollection);
+    updateZoomCoverage();
     customBandsBtnContainer.style.display = (p && p.params === 'custom' && currentCollection.custom_channels) ? 'block' : 'none';
 }
 
@@ -237,6 +293,7 @@ async function renderLayer(dateStr) {
     
     const searchPayload = { "collections": [col.id] };
     if (col.render_type !== 'static_raster' && dateStr) searchPayload["datetime"] = dateStr;
+    else if (col.render_type === 'static_raster' && presetData.datetime) searchPayload["datetime"] = presetData.datetime;
     if (col.cloud_filter) searchPayload["query"] = { "eo:cloud_cover": { "lt": parseInt(cloudCoverInput.value) } };
     
     try {
@@ -245,7 +302,7 @@ async function renderLayer(dateStr) {
         });
         const data = await res.json();
         if (data.searchid) {
-            cachedLayer.setUrl(`https://planetarycomputer.microsoft.com/api/data/v1/mosaic/tiles/${data.searchid}/WebMercatorQuad/{z}/{x}/{y}@1x?collection=${col.id}&${params}&format=png`);
+            cachedLayer.setUrl(`https://planetarycomputer.microsoft.com/api/data/v1/mosaic/${data.searchid}/tiles/WebMercatorQuad/{z}/{x}/{y}@1x?collection=${col.id}&${params}&format=png`);
             loadingLabel.innerHTML = "Готово"; loadingLabel.style.color = "green";
         } else { loadingLabel.innerHTML = "Ошибка мозаики"; loadingLabel.style.color = "red"; }
     } catch (e) { loadingLabel.innerHTML = "Ошибка API"; loadingLabel.style.color = "red"; }
@@ -253,7 +310,7 @@ async function renderLayer(dateStr) {
 
 // ========== Очистка ==========
 async function clearAllCaches() {
-    await caches.delete(CACHE_NAME);
+    try { if (window.caches) await caches.delete(CACHE_NAME); } catch (e) {}
     localStorage.setItem('stac_cache_reg', '[]');
     updateCacheSizeLabel();
     try { await fetch('/api/clear_saved_data'); } catch(e) {}
@@ -270,7 +327,7 @@ async function searchAvailableDates() {
         return;
     }
 
-    if (mosaicToggle && mosaicToggle.checked) {
+    if (compositeActive()) {
         availableDatesGroup.style.display = 'none';
         renderSelectedDate();
         return;
@@ -280,8 +337,9 @@ async function searchAvailableDates() {
     const dTo = searchDateTo.value;
     if (!dFrom || !dTo) { loadingLabel.innerHTML = "Укажите период"; return; }
     
-    if (map.getZoom() < 6) {
-        loadingLabel.innerHTML = "Приблизьте карту"; loadingLabel.style.color = "orange";
+    const searchFromZoom = col.render_type === 'server_overlay' ? 3 : Math.max(collectionMinZoom(col) - 1, 3);
+    if (map.getZoom() < searchFromZoom) {
+        loadingLabel.innerHTML = `Приблизьте карту до масштаба ${searchFromZoom}`; loadingLabel.style.color = "orange";
         cachedLayer.setUrl(""); if (netcdfOverlay) { map.removeLayer(netcdfOverlay); netcdfOverlay = null; }
         actualDatesList.innerHTML = "Нет данных"; return;
     }
@@ -355,7 +413,7 @@ async function renderSelectedDate() {
         return;
     }
 
-    if (mosaicToggle && mosaicToggle.checked) {
+    if (compositeActive()) {
         const dFrom = searchDateFrom.value;
         const dTo = searchDateTo.value;
         if (!dFrom || !dTo) return;
@@ -672,8 +730,8 @@ btnBuildTs.addEventListener('click', async () => {
         const ctx = document.getElementById('tsChart').getContext('2d');
         if (tsChart) tsChart.destroy();
         
-        const colorMap = { 'L2__NO2___': '#e53935', 'L2__CO____': '#fb8c00', 'L2__O3____': '#1e88e5' };
-        const lineColor = colorMap[product] || '#333';
+        const palette = ['#e53935', '#fb8c00', '#1e88e5', '#8e24aa', '#43a047', '#6d4c41', '#00897b', '#546e7a'];
+        const lineColor = palette[tsProductSelect.selectedIndex % palette.length];
         
         tsChart = new Chart(ctx, {
             type: 'line',
@@ -769,6 +827,19 @@ if (btnDownloadPNG) {
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
+    });
+}
+
+function populateTimeseriesProducts() {
+    const s5p = CATALOG.collections.find(c => c.render_type === 'server_overlay');
+    if (!s5p) return;
+    tsProductSelect.innerHTML = '';
+    Object.entries(s5p.presets).forEach(([key, p]) => {
+        const opt = document.createElement('option');
+        opt.value = key;
+        opt.textContent = p.name;
+        opt.title = p.description || '';
+        tsProductSelect.appendChild(opt);
     });
 }
 
