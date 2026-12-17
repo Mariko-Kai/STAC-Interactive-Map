@@ -4,15 +4,15 @@
 
 ## Tech Stack
 
-- **Backend**: Python 3.10+, Flask
+- **Backend**: Python 3.12+, Flask
 - **Frontend**: HTML5, Vanilla CSS, JavaScript (ES6+), Leaflet.js, Chart.js
 - **Data APIs**: Microsoft Planetary Computer (STAC API), TiTiler (Mosaic API)
-- **Analysis Libraries**: Xarray, Rioxarray, Matplotlib, Geopandas
+- **Analysis Libraries**: Xarray, h5netcdf, Matplotlib
 
 ## Getting Started
 
 ### 1. Prerequisites
-Ensure you have Python 3.10 or higher installed on your system.
+Ensure you have Python 3.12 or higher installed on your system. The pinned versions in `requirements.txt` are tested on Python 3.14.
 
 It is highly recommended to use a virtual environment:
 ```bash
@@ -30,10 +30,22 @@ pip install -r requirements.txt
 ```
 
 ### 3. Run the Application
-Launch the Flask server:
+Launch the server (production WSGI server Waitress, no debug mode):
 ```bash
 python app.py
 ```
+
+Optional environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `STAC_HOST` | `127.0.0.1` | Interface to listen on. Use `0.0.0.0` only behind a trusted network or proxy. |
+| `STAC_PORT` | `5000` | Port. |
+| `STAC_THREADS` | `8` | Worker threads. |
+| `STAC_LOG_LEVEL` | `INFO` | Log level for `app.log`. |
+| `STAC_S5P_CACHE_MB` | `1024` | Size limit of the Sentinel-5P cache in `data/cache/s5p`; oldest files are evicted first. |
+
+Saved layers go to `data/saved_layers` as PNG with `.pgw`/`.prj` (EPSG:3857), so they open in QGIS in place.
 
 ### 4. Access the UI
 Open your web browser and navigate to:
