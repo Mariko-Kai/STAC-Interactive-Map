@@ -30,24 +30,59 @@ const overviewLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/s
 
 // ========== CacheManager ==========
 const CACHE_NAME = 'stac-mosaics-cache';
-const MAX_CACHE_SIZE = 300 * 1024 * 1024;
+const MAX_CACHE_SIZE = 100 * 1024 * 1024;
+const MAX_CACHE_ENTRIES = 3000;
+const CACHE_REGISTRY_KEY = 'stac_cache_reg';
 const cacheSizeLabel = document.getElementById('cacheSizeLabel');
 const loadingLabel = document.getElementById('loadingLabel');
 const cursorCoords = document.getElementById('cursorCoords');
 const actualDatesList = document.getElementById('actualDatesList');
 
-async function updateCacheSizeLabel() {
-    let reg = JSON.parse(localStorage.getItem('stac_cache_reg') || '[]');
-    let sizeMB = (reg.reduce((a, b) => a + b.size, 0) / (1024 * 1024)).toFixed(1);
-    cacheSizeLabel.innerHTML = `Кэш: ${sizeMB}МБ`;
+let cacheAvailable = true;
+
+function readCacheRegistry() {
+    try { return JSON.parse(localStorage.getItem(CACHE_REGISTRY_KEY) || '[]'); } catch (e) { return []; }
 }
+
+function writeCacheRegistry(reg) {
+    try { localStorage.setItem(CACHE_REGISTRY_KEY, JSON.stringify(reg)); } catch (e) {}
+}
+
+function updateCacheSizeLabel() {
+    if (!cacheAvailable) { cacheSizeLabel.innerHTML = 'Кэш: недоступен'; return; }
+    const reg = readCacheRegistry();
+    const sizeMB = (reg.reduce((a, b) => a + b.size, 0) / (1024 * 1024)).toFixed(1);
+    cacheSizeLabel.innerHTML = `Кэш: ${sizeMB} / ${MAX_CACHE_SIZE / (1024 * 1024)} МБ`;
+}
+
+function touchCacheEntry(url) {
+    const reg = readCacheRegistry();
+    const i = reg.findIndex(e => e.url === url);
+    if (i < 0) return;
+    const [entry] = reg.splice(i, 1);
+    entry.timestamp = Date.now();
+    reg.push(entry);
+    writeCacheRegistry(reg);
+}
+
 async function manageCacheSize(url, newSize, cache) {
-    let reg = JSON.parse(localStorage.getItem('stac_cache_reg') || '[]');
+    const reg = readCacheRegistry().filter(e => e.url !== url);
     reg.push({url, size: newSize, timestamp: Date.now()});
     let cur = reg.reduce((a, b) => a + b.size, 0);
-    while (cur > MAX_CACHE_SIZE && reg.length > 0) { const o = reg.shift(); await cache.delete(o.url); cur -= o.size; }
-    localStorage.setItem('stac_cache_reg', JSON.stringify(reg));
+    while ((cur > MAX_CACHE_SIZE || reg.length > MAX_CACHE_ENTRIES) && reg.length > 0) {
+        const o = reg.shift();
+        await cache.delete(o.url);
+        cur -= o.size;
+    }
+    writeCacheRegistry(reg);
     updateCacheSizeLabel();
+}
+
+function showBlob(tile, blob) {
+    const objectUrl = URL.createObjectURL(blob);
+    tile.addEventListener('load', () => URL.revokeObjectURL(objectUrl), { once: true });
+    tile.addEventListener('error', () => URL.revokeObjectURL(objectUrl), { once: true });
+    tile.src = objectUrl;
 }
 
 function openTileCache() {
@@ -68,15 +103,19 @@ L.TileLayer.Cached = L.TileLayer.extend({
         var url = this.getTileUrl(coords);
         if (!url) { setTimeout(() => done(null, tile), 0); return tile; }
         openTileCache().catch(() => null).then(async (cache) => {
-            if (!cache) { loadTileDirect(tile, url, done); return; }
+            if (!cache) {
+                if (cacheAvailable) { cacheAvailable = false; updateCacheSizeLabel(); }
+                loadTileDirect(tile, url, done);
+                return;
+            }
             try {
                 const r = await cache.match(url);
-                if (r) { tile.src = URL.createObjectURL(await r.blob()); done(null, tile); return; }
+                if (r) { showBlob(tile, await r.blob()); touchCacheEntry(url); done(null, tile); return; }
                 const f = await fetch(url);
                 if (!f.ok) throw new Error("HTTP " + f.status);
                 const blob = await f.clone().blob();
                 manageCacheSize(url, blob.size, cache).then(() => cache.put(url, f));
-                tile.src = URL.createObjectURL(blob);
+                showBlob(tile, blob);
                 done(null, tile);
             } catch (err) { tile.src = url; done(err, tile); }
         });
@@ -173,7 +212,6 @@ function compositeActive() {
 
 mosaicToggle.addEventListener('change', () => {
     availableDatesSelect.disabled = compositeActive();
-    clearAllCaches();
     renderSelectedDate();
 });
 
@@ -199,6 +237,7 @@ function populateCollections() {
 }
 
 function onCollectionChange() {
+    currentLayerState = null;
     currentCollection = CATALOG.collections.find(c => c.id === collectionSelect.value);
     if (!currentCollection) return;
     applyCollectionZoom(currentCollection);
@@ -272,16 +311,13 @@ async function renderLayer(dateStr) {
     loadingLabel.style.color = "orange";
     
     if (netcdfOverlay) { map.removeLayer(netcdfOverlay); netcdfOverlay = null; }
+    if (s5pRequest) { s5pRequest.abort(); s5pRequest = null; }
+    currentLayerState = null;
+    showLegend(col.render_type === 'server_overlay' ? presetData.legend : null, presetData.name);
 
     if (col.render_type === 'server_overlay') {
         cachedLayer.setUrl("");
-        const b = map.getBounds();
-        const bbox_str = `${b.getWest()},${b.getSouth()},${b.getEast()},${b.getNorth()}`;
-        const product = presetData.product || presetSelect.value;
-        const url = `/api/render_netcdf?date=${dateStr}&product=${product}&bbox=${bbox_str}&collection=${col.id}`;
-        netcdfOverlay = L.imageOverlay(url, b, {opacity: 0.7}).addTo(map);
-        netcdfOverlay.on('load', () => { loadingLabel.innerHTML = "Готово (NetCDF)"; loadingLabel.style.color = "green"; });
-        netcdfOverlay.on('error', () => { loadingLabel.innerHTML = "Ошибка NetCDF"; loadingLabel.style.color = "red"; });
+        await renderS5P(presetData.product || presetSelect.value, dateStr);
         return;
     }
     
@@ -303,18 +339,150 @@ async function renderLayer(dateStr) {
         const data = await res.json();
         if (data.searchid) {
             cachedLayer.setUrl(`https://planetarycomputer.microsoft.com/api/data/v1/mosaic/${data.searchid}/tiles/WebMercatorQuad/{z}/{x}/{y}@1x?collection=${col.id}&${params}&format=png`);
+            currentLayerState = {
+                sat: col.id, searchid: data.searchid, params, preset: presetSelect.value,
+                label: layerLabel(col, dateStr, presetData),
+            };
             loadingLabel.innerHTML = "Готово"; loadingLabel.style.color = "green";
+            autoSaveIfEnabled();
         } else { loadingLabel.innerHTML = "Ошибка мозаики"; loadingLabel.style.color = "red"; }
     } catch (e) { loadingLabel.innerHTML = "Ошибка API"; loadingLabel.style.color = "red"; }
+}
+
+let s5pRequest = null;
+let currentLayerState = null;
+const btnSaveImage = document.getElementById('btnSaveImage');
+const autoSaveToggle = document.getElementById('autoSaveToggle');
+const s5pLegend = document.getElementById('s5pLegend');
+
+function bboxString(b) {
+    const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+    return [clamp(b.getWest(), -180, 180), clamp(b.getSouth(), -85, 85), clamp(b.getEast(), -180, 180), clamp(b.getNorth(), -85, 85)]
+        .map(v => v.toFixed(5)).join(',');
+}
+
+function boundsFromBbox(bbox) {
+    const [w, s, e, n] = bbox.split(',').map(Number);
+    return L.latLngBounds([s, w], [n, e]);
+}
+
+function formatValue(v) {
+    if (v === 0) return '0';
+    const a = Math.abs(v);
+    return (a >= 0.01 && a < 10000) ? String(+v.toPrecision(3)) : v.toExponential(1);
+}
+
+function formatSeconds(sec) {
+    if (sec < 60) return `${Math.max(1, Math.round(sec))} с`;
+    return `${Math.floor(sec / 60)} мин ${Math.round(sec % 60)} с`;
+}
+
+function showLegend(legend, title) {
+    if (!legend) { s5pLegend.style.display = 'none'; return; }
+    document.getElementById('s5pLegendTitle').textContent = `${title}, ${legend.unit}`;
+    document.getElementById('s5pLegendBar').style.background = `linear-gradient(to right, ${legend.colors.join(', ')})`;
+    document.getElementById('s5pLegendMin').textContent = formatValue(legend.min);
+    document.getElementById('s5pLegendMax').textContent = formatValue(legend.max) + '+';
+    s5pLegend.style.display = 'block';
+}
+
+function layerLabel(col, dateStr, presetData) {
+    if (col.render_type === 'static_raster') return presetData.datetime ? presetData.datetime.substring(0, 4) : 'static';
+    if (!dateStr) return 'layer';
+    const parts = dateStr.split('/').map(p => p.substring(0, 10));
+    return parts[0] === parts[1] || parts.length === 1 ? parts[0] : `${parts[0]}_${parts[1]}`;
+}
+
+async function renderS5P(product, dateStr) {
+    const bbox = bboxString(map.getBounds());
+    const query = `date=${dateStr}&product=${product}&bbox=${bbox}`;
+    const controller = new AbortController();
+    s5pRequest = controller;
+    try {
+        const est = await (await fetch(`/api/render_netcdf/estimate?${query}`, { signal: controller.signal })).json();
+        if (est.granules !== undefined) {
+            loadingLabel.innerHTML = est.uncached
+                ? `Sentinel-5P: ${est.granules} пролёт(ов) за ${est.date}, скачивание ≈ ${formatSeconds(est.seconds)}–${formatSeconds(est.seconds_high)}`
+                : `Sentinel-5P: ${est.granules} пролёт(ов) за ${est.date}, из кэша`;
+        }
+        const res = await fetch(`/api/render_netcdf?${query}`, { signal: controller.signal });
+        if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            loadingLabel.innerHTML = err.error || `Ошибка Sentinel-5P (HTTP ${res.status})`;
+            loadingLabel.style.color = "red";
+            return;
+        }
+        const blob = await res.blob();
+        if (s5pRequest !== controller) return;
+        const objectUrl = URL.createObjectURL(blob);
+        netcdfOverlay = L.imageOverlay(objectUrl, boundsFromBbox(bbox), { opacity: 0.7 }).addTo(map);
+        netcdfOverlay.on('remove', () => URL.revokeObjectURL(objectUrl));
+        const day = res.headers.get('X-S5P-Date');
+        const granules = res.headers.get('X-S5P-Granules');
+        actualDatesList.innerHTML = day === dateStr ? `${day} (${granules} пролёт.)` : `${day} — ближайшая дата к ${dateStr} (${granules} пролёт.)`;
+        currentLayerState = { sat: currentCollection.id, product, date: dateStr, bbox };
+        loadingLabel.innerHTML = "Готово (Sentinel-5P)"; loadingLabel.style.color = "green";
+        autoSaveIfEnabled();
+    } catch (e) {
+        if (e.name === 'AbortError') return;
+        loadingLabel.innerHTML = "Ошибка сети Sentinel-5P"; loadingLabel.style.color = "red";
+    } finally {
+        if (s5pRequest === controller) s5pRequest = null;
+    }
+}
+
+function autoSaveIfEnabled() {
+    if (autoSaveToggle.checked) saveCurrentLayer(false);
+}
+
+async function saveCurrentLayer(download) {
+    if (!currentLayerState) {
+        loadingLabel.innerHTML = "Сначала покажите слой на карте"; loadingLabel.style.color = "red";
+        return;
+    }
+    const body = Object.assign({}, currentLayerState);
+    if (!body.bbox) body.bbox = bboxString(map.getBounds());
+    btnSaveImage.disabled = true;
+    const previous = loadingLabel.innerHTML;
+    loadingLabel.innerHTML = "Сохранение снимка..."; loadingLabel.style.color = "orange";
+    try {
+        const res = await fetch('/api/download', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+        });
+        const data = await res.json();
+        if (data.status !== 'success') {
+            loadingLabel.innerHTML = data.error || "Не удалось сохранить"; loadingLabel.style.color = "red";
+            return;
+        }
+        loadingLabel.innerHTML = `Сохранено: ${data.width}×${data.height} px` + (data.zoom !== null ? `, масштаб ${data.zoom}` : '');
+        loadingLabel.style.color = "green";
+        loadingLabel.title = data.file;
+        if (download) {
+            const link = document.createElement('a');
+            link.href = data.url;
+            link.download = data.file;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+        }
+    } catch (e) {
+        loadingLabel.innerHTML = previous; loadingLabel.style.color = "red";
+    } finally {
+        btnSaveImage.disabled = false;
+    }
 }
 
 // ========== Очистка ==========
 async function clearAllCaches() {
     try { if (window.caches) await caches.delete(CACHE_NAME); } catch (e) {}
-    localStorage.setItem('stac_cache_reg', '[]');
+    writeCacheRegistry([]);
     updateCacheSizeLabel();
-    try { await fetch('/api/clear_saved_data'); } catch(e) {}
 }
+
+cacheSizeLabel.addEventListener('click', () => {
+    if (confirm('Очистить кэш тайлов в браузере?')) clearAllCaches();
+});
+updateCacheSizeLabel();
 
 // ========== Поиск ==========
 async function searchAvailableDates() {
@@ -445,12 +613,13 @@ async function renderSelectedDate() {
 
 // ========== События ==========
 cloudCoverInput.addEventListener('input', () => { cloudCoverValue.innerText = cloudCoverInput.value; });
-btnSearchDates.addEventListener('click', () => { clearAllCaches(); searchAvailableDates(); });
-availableDatesSelect.addEventListener('change', () => { clearAllCaches(); renderSelectedDate(); });
+btnSearchDates.addEventListener('click', () => { searchAvailableDates(); });
+availableDatesSelect.addEventListener('change', () => { renderSelectedDate(); });
 
-collectionSelect.addEventListener('change', () => { clearAllCaches(); onCollectionChange(); searchAvailableDates(); });
-presetSelect.addEventListener('change', () => { clearAllCaches(); checkCustomBands(); renderSelectedDate(); });
-btnRefresh.addEventListener('click', () => { clearAllCaches(); searchAvailableDates(); });
+collectionSelect.addEventListener('change', () => { onCollectionChange(); searchAvailableDates(); });
+presetSelect.addEventListener('change', () => { checkCustomBands(); renderSelectedDate(); });
+btnRefresh.addEventListener('click', () => { searchAvailableDates(); });
+btnSaveImage.addEventListener('click', () => { saveCurrentLayer(true); });
 
 // ========== Модалка каналов ==========
 const modal = document.getElementById("customBandsModal");
@@ -558,7 +727,7 @@ btnCloseTs.addEventListener('click', () => {
 
 // ЛКМ по карте — выбор точки для временного ряда
 map.on('click', (e) => {
-    if (!tsPickMode) return;
+    if (!tsPickMode || suppressNextClick || isSelecting) return;
     tsSelectedPoint = { lat: e.latlng.lat, lng: e.latlng.lng };
     tsPointInput.value = `${e.latlng.lat.toFixed(5)}, ${e.latlng.lng.toFixed(5)}`;
     if (tsMarker) map.removeLayer(tsMarker);
@@ -567,6 +736,7 @@ map.on('click', (e) => {
     }).addTo(map);
     tsStatus.innerHTML = "Точка выбрана. Нажмите 'Построить график'.";
     tsStatus.style.color = "green";
+    updateTimeseriesEstimate();
 });
 
 // Переменные для управления выделением в map.js
@@ -637,11 +807,49 @@ if (btnSelectZone) {
     });
 }
 
+map.boxZoom.disable();
+let suppressNextClick = false;
+const MIN_SELECTION_PX = 6;
+
+function finishSelection(e) {
+    if (!isSelecting) return;
+    isSelecting = false;
+    map.dragging.enable();
+    document.removeEventListener('mouseup', finishSelection);
+    suppressNextClick = true;
+    setTimeout(() => { suppressNextClick = false; }, 0);
+
+    const bounds = selectionRect.getBounds();
+    const sw = map.latLngToContainerPoint(bounds.getSouthWest());
+    const ne = map.latLngToContainerPoint(bounds.getNorthEast());
+    if (Math.abs(ne.x - sw.x) < MIN_SELECTION_PX || Math.abs(ne.y - sw.y) < MIN_SELECTION_PX) {
+        map.removeLayer(selectionRect);
+        selectionRect = null;
+        tsStatus.innerHTML = "Зона слишком маленькая: тяните мышью, удерживая кнопку";
+        tsStatus.style.color = "orange";
+        return;
+    }
+    const bboxArray = bboxString(bounds).split(',').map(Number);
+    if (tsBboxInput) tsBboxInput.value = bboxArray.join(', ');
+    if (zoneSelectActive) {
+        zoneSelectActive = false;
+        btnSelectZone.style.background = '#9e9e9e';
+        btnSelectZone.innerHTML = "Выбрать зону";
+    }
+    tsStatus.innerHTML = "Зона выбрана. Нажмите 'Построить график'.";
+    tsStatus.style.color = "green";
+    updateTimeseriesEstimate();
+}
+
 // Логика выделения
 map.on('mousedown', (e) => {
+    if (e.originalEvent.button !== 0) return;
     // Включаем режим, если зажат Shift или активирована кнопка выделения зоны
     if (e.originalEvent.shiftKey || zoneSelectActive) {
+        if (tsMode !== 'bbox' && tsModeBboxBtn) tsModeBboxBtn.click();
+        e.originalEvent.preventDefault();
         isSelecting = true;
+        document.addEventListener('mouseup', finishSelection);
         startLatLng = e.latlng;
         
         // Отключаем стандартное перемещение карты, чтобы оно не мешало
@@ -665,32 +873,7 @@ map.on('mousemove', (e) => {
     }
 });
 
-map.on('mouseup', (e) => {
-    if (isSelecting) {
-        isSelecting = false;
-        map.dragging.enable();
-        
-        const bounds = selectionRect.getBounds();
-        const west = bounds.getWest().toFixed(5);
-        const south = bounds.getSouth().toFixed(5);
-        const east = bounds.getEast().toFixed(5);
-        const north = bounds.getNorth().toFixed(5);
-        
-        // Формируем BBox массив для ваших API-запросов
-        const bboxArray = [parseFloat(west), parseFloat(south), parseFloat(east), parseFloat(north)];
-        if (tsBboxInput) tsBboxInput.value = bboxArray.join(', ');
-        
-        console.log("Выбранная зона BBox:", bboxArray);
-        
-        if (zoneSelectActive) {
-            zoneSelectActive = false;
-            btnSelectZone.style.background = '#9e9e9e';
-            btnSelectZone.innerHTML = "Выбрать зону";
-            tsStatus.innerHTML = "Зона выбрана. Нажмите 'Построить график'.";
-            tsStatus.style.color = "green";
-        }
-    }
-});
+map.on('mouseup', finishSelection);
 
 
 btnBuildTs.addEventListener('click', async () => {
@@ -704,26 +887,39 @@ btnBuildTs.addEventListener('click', async () => {
     const product = tsProductSelect.value;
     const productLabel = tsProductSelect.options[tsProductSelect.selectedIndex].text;
     
-    tsStatus.innerHTML = "Загрузка данных... Это может занять 30-60 секунд.";
-    tsStatus.style.color = "blue";
     btnBuildTs.disabled = true;
+    tsStatus.style.color = "blue";
+    tsStatus.innerHTML = "Поиск снимков...";
+    const est = await fetchTimeseriesEstimate();
+    if (est && est.granules > est.limit) {
+        tsStatus.innerHTML = `Слишком много снимков: ${est.granules} (предел ${est.limit}). Сократите период или зону.`;
+        tsStatus.style.color = "red";
+        btnBuildTs.disabled = false;
+        return;
+    }
+    const started = Date.now();
+    const tick = () => {
+        const elapsed = (Date.now() - started) / 1000;
+        if (!est) { tsStatus.innerHTML = `Загрузка данных... прошло ${formatSeconds(elapsed)}`; return; }
+        const left = est.seconds - elapsed;
+        tsStatus.innerHTML = `Загрузка ${est.granules} снимков (${est.cached} в кэше): прошло ${formatSeconds(elapsed)}, ` +
+            (left > 0 ? `осталось ≈ ${formatSeconds(left)}` : `дольше обычного, до ≈ ${formatSeconds(est.seconds_high)}`);
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
     
     try {
-        let url = `/api/timeseries?date_from=${tsDateFrom.value}&date_to=${tsDateTo.value}&product=${product}`;
-        if (tsMode === 'point') {
-            url += `&lat=${tsSelectedPoint.lat}&lng=${tsSelectedPoint.lng}`;
-        } else {
-            const bboxVal = tsBboxInput.value.replace(/\s+/g, '');
-            url += `&bbox=${bboxVal}&agg_method=${tsAggSelect.value}`;
-        }
+        let url = `/api/timeseries?${timeseriesQuery()}`;
+        if (tsMode === 'bbox') url += `&agg_method=${tsAggSelect.value}`;
         
         const res = await fetch(url);
+        clearInterval(timer);
         const data = await res.json();
         
         if (data.error) { tsStatus.innerHTML = `Ошибка: ${data.error}`; tsStatus.style.color = "red"; btnBuildTs.disabled = false; return; }
         if (!data.points || data.points.length === 0) { tsStatus.innerHTML = "Нет данных за указанный период"; tsStatus.style.color = "orange"; btnBuildTs.disabled = false; return; }
         
-        tsStatus.innerHTML = `Найдено ${data.points.length} точек. ${data.product_info.label} (${data.product_info.unit})`;
+        tsStatus.innerHTML = `Найдено ${data.points.length} точек за ${formatSeconds((Date.now() - started) / 1000)}. ${data.product_info.label} (${data.product_info.unit})`;
         tsStatus.style.color = "green";
         
         // Построить график
@@ -763,6 +959,7 @@ btnBuildTs.addEventListener('click', async () => {
         if (tsExportRow) tsExportRow.style.display = 'flex';
         
     } catch (e) {
+        clearInterval(timer);
         tsStatus.innerHTML = `Ошибка сети: ${e.message}`;
         tsStatus.style.color = "red";
         const tsExportRow = document.getElementById('tsExportRow');
@@ -770,6 +967,42 @@ btnBuildTs.addEventListener('click', async () => {
     }
     btnBuildTs.disabled = false;
 });
+
+function timeseriesQuery() {
+    let q = `date_from=${tsDateFrom.value}&date_to=${tsDateTo.value}&product=${tsProductSelect.value}`;
+    if (tsMode === 'point') return q + `&lat=${tsSelectedPoint.lat}&lng=${tsSelectedPoint.lng}`;
+    return q + `&bbox=${tsBboxInput.value.replace(/\s+/g, '')}`;
+}
+
+function timeseriesReady() {
+    if (!tsDateFrom.value || !tsDateTo.value) return false;
+    return tsMode === 'point' ? !!tsSelectedPoint : !!(tsBboxInput && tsBboxInput.value);
+}
+
+async function fetchTimeseriesEstimate() {
+    if (!timeseriesReady()) return null;
+    try {
+        const res = await fetch(`/api/timeseries/estimate?${timeseriesQuery()}`);
+        const data = await res.json();
+        return res.ok ? data : null;
+    } catch (e) { return null; }
+}
+
+let estimateSeq = 0;
+async function updateTimeseriesEstimate() {
+    const seq = ++estimateSeq;
+    const est = await fetchTimeseriesEstimate();
+    if (seq !== estimateSeq || !est || btnBuildTs.disabled) return;
+    const base = tsStatus.innerHTML.split('<br>')[0];
+    let note;
+    if (est.granules === 0) note = 'Снимков за период нет.';
+    else if (est.granules > est.limit) note = `Снимков ${est.granules}, предел ${est.limit}: сократите период или зону.`;
+    else if (!est.uncached) note = `${est.granules} снимков, все в кэше: ≈ ${formatSeconds(est.seconds)}.`;
+    else note = `${est.granules} снимков, ${est.uncached} скачать: ≈ ${formatSeconds(est.seconds)}–${formatSeconds(est.seconds_high)}.`;
+    tsStatus.innerHTML = `${base}<br><span style="color:#555">${note}</span>`;
+}
+
+[tsDateFrom, tsDateTo, tsProductSelect].forEach(el => el.addEventListener('change', updateTimeseriesEstimate));
 
 // Переменная для хранения последних данных временного ряда
 let currentTimeseriesData = null;

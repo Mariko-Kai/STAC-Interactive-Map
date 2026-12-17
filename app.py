@@ -1,29 +1,83 @@
-from flask import Flask, render_template, request, jsonify, send_file
+from flask import Flask, render_template, request, jsonify, send_file, send_from_directory
+import csv
 import os
-
 import sys
 import logging
-from datetime import datetime
+import tempfile
+import threading
 
 # Настройка логирования в файл
 logging.basicConfig(
-    level=logging.DEBUG,
-    format='%(asctime)s [%(levelname)s] %(message)s',
+    level=os.environ.get("STAC_LOG_LEVEL", "INFO").upper(),
+    format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
     handlers=[
         logging.FileHandler("app.log", encoding="utf-8"),
         logging.StreamHandler(sys.stdout)
     ]
 )
+for noisy in ("fsspec", "urllib3", "matplotlib", "h5py", "PIL"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)
 
 sys.path.append(os.path.join(os.path.dirname(__file__), 'src'))
 
-from netcdf_processor import generate_netcdf_overlay
-from downloader import save_layer_data
+from netcdf_processor import estimate_overlay, render_overlay
+from downloader import SAVE_DIR, DownloadError, save_layer_data
+from pollution_analyzer import PollutionAnalyzer
 from satellite_catalog import get_catalog
 from s5p import DEFAULT_PRODUCT, S5P_COLLECTION
+from validation import (
+    InvalidParameter,
+    parse_agg,
+    parse_bbox,
+    parse_date,
+    parse_point,
+    parse_product,
+    parse_range,
+    require,
+)
+
+OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "output")
+_export_lock = threading.Lock()
 
 app = Flask(__name__)
 app.json.sort_keys = False
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
+
+logger = logging.getLogger("stac")
+
+
+@app.errorhandler(InvalidParameter)
+def handle_invalid_parameter(exc):
+    return jsonify({"error": str(exc)}), 400
+
+
+@app.errorhandler(DownloadError)
+def handle_download_error(exc):
+    return jsonify({"status": "error", "error": str(exc)}), 422
+
+
+@app.after_request
+def security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    return response
+
+
+def internal_error(message):
+    logger.exception(message)
+    return jsonify({"status": "error", "error": "Внутренняя ошибка сервера, подробности в app.log."}), 500
+
+
+def timeseries_location():
+    bbox_str = request.args.get('bbox')
+    if bbox_str:
+        return parse_bbox(bbox_str), None
+    point = parse_point(request.args.get('lat', type=float), request.args.get('lng', type=float))
+    if point is None:
+        raise InvalidParameter("Укажите bbox или точку (lat, lng).")
+    return None, point
+
 
 @app.route('/api/catalog')
 def api_catalog():
@@ -37,59 +91,67 @@ def index():
 
 @app.route('/api/render_netcdf')
 def api_render_netcdf():
-    date_str = request.args.get('date')
-    product = request.args.get('product')
-    bbox_str = request.args.get('bbox')
-    collection = request.args.get('collection', S5P_COLLECTION)
-    
-    if not all([date_str, product, bbox_str]):
-        return jsonify({"error": "Missing parameters"}), 400
+    date_str = parse_date(request.args.get('date'))
+    product = parse_product(request.args.get('product'))
+    bbox = parse_bbox(request.args.get('bbox'))
     try:
-        datetime.strptime(date_str, "%Y-%m-%d")
-    except ValueError:
-        return jsonify({"error": "Parameter 'date' must be YYYY-MM-DD"}), 400
-        
+        img_buf, meta, err = render_overlay(date_str, product, bbox)
+    except Exception:
+        return internal_error("NetCDF Rendering Exception")
+    if err:
+        return jsonify({"error": err}), 404
+    logger.info("NetCDF render %s %s -> %s, %s granules", date_str, product, meta["date"], meta["granules"])
+    response = send_file(img_buf, mimetype='image/png')
+    response.headers["X-S5P-Date"] = meta["date"]
+    response.headers["X-S5P-Granules"] = str(meta["granules"])
+    return response
+
+@app.route('/api/render_netcdf/estimate')
+def api_render_netcdf_estimate():
+    date_str = parse_date(request.args.get('date'))
+    product = parse_product(request.args.get('product'))
+    bbox = parse_bbox(request.args.get('bbox'))
     try:
-        bbox = [float(x) for x in bbox_str.split(',')]
-        img_buf, err = generate_netcdf_overlay(date_str, product, bbox, collection=collection)
-        
-        if err or img_buf is None:
-            app.logger.error(f"NetCDF Render Error [{collection}]: {err}")
-            return jsonify({"error": err}), 500
-            
-        app.logger.info(f"NetCDF Render Success [{collection}]: {date_str} {product}")
-        return send_file(img_buf, mimetype='image/png')
-    except Exception as e:
-        app.logger.exception(f"NetCDF Rendering Exception [{collection}]")
-        return jsonify({"error": str(e)}), 500
+        return jsonify(estimate_overlay(date_str, product, bbox))
+    except Exception:
+        return internal_error("NetCDF estimate exception")
+
+@app.route('/api/timeseries/estimate')
+def api_timeseries_estimate():
+    date_from, date_to = parse_range(request.args.get('date_from'), request.args.get('date_to'))
+    product = parse_product(request.args.get('product', DEFAULT_PRODUCT))
+    bbox, point = timeseries_location()
+    try:
+        return jsonify(PollutionAnalyzer(product=product).estimate(date_from, date_to, bbox=bbox, point=point))
+    except Exception:
+        return internal_error("Timeseries estimate exception")
+
+def export_timeseries(analyzer, raw_result):
+    with _export_lock:
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        fd, tmp_csv = tempfile.mkstemp(dir=OUTPUT_DIR, suffix=".csv")
+        # Сохранение в CSV
+        with os.fdopen(fd, mode='w', encoding='utf-8', newline='') as f:
+            writer = csv.writer(f)
+            unit_label = raw_result.get("unit", "mol/m²")
+            writer.writerow(["Date", f"Value ({unit_label})"])
+            for d, v in zip(raw_result.get("dates", []), raw_result.get("values", [])):
+                writer.writerow([d, v])
+        os.replace(tmp_csv, os.path.join(OUTPUT_DIR, "timeseries.csv"))
+        # Рендеринг и сохранение PNG-графика
+        if raw_result.get("dates"):
+            analyzer.plot_chart(raw_result, save_path=os.path.join(OUTPUT_DIR, "timeseries_chart.png"))
 
 @app.route('/api/timeseries')
 def api_timeseries():
     """Возвращает временной ряд значений S5P для указанной точки или зоны (BBox)."""
-    lat = request.args.get('lat', type=float)
-    lng = request.args.get('lng', type=float)
-    bbox_str = request.args.get('bbox')
-    date_from = request.args.get('date_from')
-    date_to = request.args.get('date_to')
-    product = request.args.get('product', DEFAULT_PRODUCT)
-    agg_method = request.args.get('agg_method', 'mean')
-    
-    if not date_from or not date_to:
-        return jsonify({"error": "Missing date parameters (date_from, date_to)"}), 400
-        
-    if not bbox_str and (lat is None or lng is None):
-        return jsonify({"error": "Missing location parameters: specify either bbox or (lat, lng)"}), 400
-        
+    date_from, date_to = parse_range(request.args.get('date_from'), request.args.get('date_to'))
+    product = parse_product(request.args.get('product', DEFAULT_PRODUCT))
+    agg_method = parse_agg(request.args.get('agg_method', 'mean'))
+    bbox, point = timeseries_location()
+
+    analyzer = PollutionAnalyzer(product=product)
     try:
-        if bbox_str:
-            bbox = [float(x) for x in bbox_str.split(',')]
-            point = None
-        else:
-            bbox = None
-            point = (lat, lng)
-            
-        from pollution_analyzer import PollutionAnalyzer
-        analyzer = PollutionAnalyzer(product=product)
         raw_result = analyzer.get_timeseries(
             date_from=date_from,
             date_to=date_to,
@@ -97,89 +159,74 @@ def api_timeseries():
             point=point,
             agg_method=agg_method
         )
-        
-        # Преобразуем формат PollutionAnalyzer в формат, ожидаемый фронтендом
-        points = []
-        for d, v in zip(raw_result.get("dates", []), raw_result.get("values", [])):
-            points.append({
-                "date": d,
-                "value": round(float(v), 10) if v is not None else 0.0
-            })
-            
-        result = {
-            "points": points,
-            "product_info": {
-                "label": analyzer.label,
-                "unit": raw_result.get("unit", "mol/m²")
-            },
-            "count": len(points)
-        }
-        # Автоматически сохраняем данные в CSV и PNG график на сервере
-        try:
-            import csv
-            os.makedirs(os.path.join("data", "output"), exist_ok=True)
-            
-            # Сохранение в CSV
-            csv_path = os.path.join("data", "output", "timeseries.csv")
-            with open(csv_path, mode='w', encoding='utf-8', newline='') as f:
-                writer = csv.writer(f)
-                unit_label = raw_result.get("unit", "mol/m²")
-                writer.writerow(["Date", f"Value ({unit_label})"])
-                for d, v in zip(raw_result.get("dates", []), raw_result.get("values", [])):
-                    writer.writerow([d, v])
-            
-            # Рендеринг и сохранение PNG-графика
-            chart_path = os.path.join("data", "output", "timeseries_chart.png")
-            analyzer.plot_chart(raw_result, save_path=chart_path)
-            
-            app.logger.info(f"Successfully exported timeseries to CSV: {os.path.abspath(csv_path)} and PNG: {os.path.abspath(chart_path)}")
-        except Exception as export_err:
-            app.logger.error(f"Error exporting timeseries files on server: {export_err}")
-            
-        return jsonify(result)
-    except Exception as e:
-        app.logger.exception("Timeseries Exception")
-        return jsonify({"error": str(e)}), 500
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception:
+        return internal_error("Timeseries Exception")
 
-@app.route('/api/download')
+    # Преобразуем формат PollutionAnalyzer в формат, ожидаемый фронтендом
+    points = [
+        {"date": d, "value": round(float(v), 10)}
+        for d, v in zip(raw_result.get("dates", []), raw_result.get("values", []))
+    ]
+    result = {
+        "points": points,
+        "product_info": {
+            "label": analyzer.label,
+            "unit": raw_result.get("unit", analyzer.unit)
+        },
+        "count": len(points)
+    }
+    # Автоматически сохраняем данные в CSV и PNG график на сервере
+    try:
+        export_timeseries(analyzer, raw_result)
+    except Exception as export_err:
+        logger.error("Error exporting timeseries files on server: %s", export_err)
+    return jsonify(result)
+
+@app.route('/api/download', methods=['POST'])
 def api_download():
-    sat = request.args.get('sat')
-    date_str = request.args.get('date')
-    bbox_str = request.args.get('bbox')
-    product = request.args.get('product', '')
-    searchid = request.args.get('searchid', '')
-    params = request.args.get('params', '')
-    
-    if not all([sat, date_str, bbox_str]):
-        return jsonify({"error": "Missing parameters", "status": "error"}), 400
-        
+    body = request.get_json(silent=True) or {}
+    sat = require(body.get('sat'), 'sat')
+    bbox = parse_bbox(body.get('bbox'))
+    if sat == S5P_COLLECTION:
+        label = parse_date(body.get('date'))
+        product = parse_product(body.get('product'))
+    else:
+        label = str(body.get('label') or 'layer')[:80]
+        product = ''
     try:
-        bbox = [float(x) for x in bbox_str.split(',')]
-        success, msg, filepath = save_layer_data(sat, date_str, bbox, product, searchid, params)
-        
-        if success:
-            return jsonify({"status": "success", "filepath": os.path.abspath(filepath)})
-        else:
-            return jsonify({"status": "error", "error": msg}), 500
-    except Exception as e:
-        return jsonify({"status": "error", "error": str(e)}), 500
+        saved = save_layer_data(
+            sat, label, bbox, product,
+            searchid=body.get('searchid'), params=body.get('params'), preset=body.get('preset'),
+        )
+    except DownloadError:
+        raise
+    except Exception:
+        return internal_error("Download exception")
+    logger.info("Saved layer %s", saved["file"])
+    return jsonify({"status": "success", **saved, "url": f"/api/saved/{saved['file']}"})
 
-@app.route('/api/clear_saved_data')
+@app.route('/api/saved/<path:name>')
+def api_saved(name):
+    return send_from_directory(SAVE_DIR, name, as_attachment=True)
+
+@app.route('/api/clear_saved_data', methods=['POST'])
 def api_clear_saved_data():
-    try:
-        folder = os.path.join("data", "saved_layers")
-        count = 0
-        for filename in os.listdir(folder):
-            file_path = os.path.join(folder, filename)
-            if os.path.isfile(file_path):
-                os.unlink(file_path)
+    count = 0
+    if os.path.isdir(SAVE_DIR):
+        for entry in os.scandir(SAVE_DIR):
+            if entry.is_file():
+                os.unlink(entry.path)
                 count += 1
-        app.logger.info(f"Cleared {count} files from saved_layers")
-        return jsonify({"status": "success", "cleared": count})
-    except Exception as e:
-        app.logger.error(f"Error clearing saved data: {e}")
-        return jsonify({"status": "error", "error": str(e)}), 500
+    logger.info("Cleared %s files from saved_layers", count)
+    return jsonify({"status": "success", "cleared": count})
 
 if __name__ == '__main__':
-    os.makedirs(os.path.join("data", "saved_layers"), exist_ok=True)
-    app.run(debug=True, port=5000)
+    from waitress import serve
+
+    os.makedirs(SAVE_DIR, exist_ok=True)
+    host = os.environ.get("STAC_HOST", "127.0.0.1")
+    port = int(os.environ.get("STAC_PORT", "5000"))
+    logger.info("Serving on http://%s:%s", host, port)
+    serve(app, host=host, port=port, threads=int(os.environ.get("STAC_THREADS", "8")))

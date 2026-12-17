@@ -48,6 +48,10 @@
         }
         .btn-secondary:hover { background-color: #757575; }
 
+        .legend { margin-bottom: 8px; font-size: 11px; }
+        .legend-title { color: #333; margin-bottom: 3px; }
+        .legend-bar { height: 10px; border-radius: 3px; border: 1px solid #ccc; }
+        .legend-scale { display: flex; justify-content: space-between; color: #555; margin-top: 2px; }
         .catalog-description {
             font-size: 11px; color: #555; margin-top: 4px; line-height: 1.35;
         }
@@ -221,11 +225,16 @@
     <b>Снимки (даты покрытия):</b><br>
     <div id="actualDatesList" style="color: #444; margin-top: 5px; margin-bottom: 10px;">Нет данных</div>
     <div id="zoomHint" style="display: none; color: #8a5a00; background: #fff4e0; border-radius: 4px; padding: 4px 6px; margin-bottom: 8px; font-size: 11px;"></div>
+    <div id="s5pLegend" class="legend" style="display: none;">
+        <div id="s5pLegendTitle" class="legend-title"></div>
+        <div id="s5pLegendBar" class="legend-bar"></div>
+        <div class="legend-scale"><span id="s5pLegendMin"></span><span id="s5pLegendMax"></span></div>
+    </div>
     
     <hr style="margin: 8px 0; border: none; border-top: 1px solid #ddd;">
     <div style="display: flex; justify-content: space-between; font-size: 11px; color: #555;">
         <span id="loadingLabel">Ожидание...</span>
-        <span id="cacheSizeLabel">Кэш: 0МБ</span>
+        <span id="cacheSizeLabel" title="Нажмите, чтобы очистить кэш тайлов" style="cursor: pointer;">Кэш: 0МБ</span>
     </div>
 </div>
 
@@ -291,9 +300,12 @@
     
     <div class="form-group" style="display: flex; gap: 10px; align-items: center;">
         <button id="btnRefresh" style="width: 50%;">Обновить зону</button>
-        <label style="font-size: 11px; display: flex; align-items: center; gap: 5px;">
+        <button id="btnSaveImage" style="width: 50%;" title="Сохранить видимую область в PNG с привязкой (.pgw, .prj)">Скачать снимок</button>
+    </div>
+    <div class="form-group" style="margin-top: -6px;">
+        <label style="font-size: 11px; display: flex; align-items: center; gap: 5px;" title="Сохранять видимую область в data/saved_layers после каждой отрисовки">
             <input type="checkbox" id="autoSaveToggle" style="width: auto;">
-            Авто-сохранение
+            Авто-сохранение на сервере
         </label>
     </div>
     

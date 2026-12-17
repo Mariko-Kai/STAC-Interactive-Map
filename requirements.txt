@@ -9,3 +9,5 @@ fsspec==2026.9.0
 aiohttp==3.14.5
 pystac-client==0.9.1
 planetary-computer==1.0.0
+pillow==13.0.0
+waitress==3.0.2

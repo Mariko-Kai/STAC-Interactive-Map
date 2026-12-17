@@ -1,17 +1,27 @@
-import numpy as np
-import matplotlib
-matplotlib.use('Agg')  # Исправление ошибки GUI/Tkinter в многопоточной среде Flask
-import matplotlib.pyplot as plt
 import logging
+import time
 
-from s5p import DEFAULT_PRODUCT, S5P_COLLECTION, get_product, open_catalog, prefer_nrti, read_swath
+import numpy as np
+from matplotlib.figure import Figure
+
+from s5p import (
+    DEFAULT_PRODUCT,
+    estimate_seconds,
+    get_product,
+    is_cached,
+    observe_run,
+    read_swaths,
+    search_is_cached,
+    search_s5p,
+)
+
+MAX_GRANULES = 400
 
 logger = logging.getLogger(__name__)
 
 class PollutionAnalyzer:
     def __init__(self, product=DEFAULT_PRODUCT):
         self.product = product
-        self.catalog = open_catalog()
         product_info = get_product(product)
         self.asset_key = product_info["asset"]
         self.var_name = product_info["variable"]
@@ -30,31 +40,24 @@ class PollutionAnalyzer:
         if not bbox and not point:
             raise ValueError("Необходимо указать либо bbox, либо point")
 
-        # Если задана точка, делаем небольшой BBox для поиска в STAC
-        search_bbox = bbox if bbox else [point[1]-0.5, point[0]-0.5, point[1]+0.5, point[0]+0.5]
-
-        search = self.catalog.search(
-            collections=[S5P_COLLECTION],
-            bbox=search_bbox,
-            datetime=f"{date_from}T00:00:00Z/{date_to}T23:59:59Z",
-            query={"s5p:product_type": {"eq": self.product}},
-            limit=100
-        )
-        
-        items = sorted(prefer_nrti(list(search.items())), key=lambda x: x.properties.get("datetime"))
+        items = self._items(date_from, date_to, bbox, point)
         if not items:
             return {"dates": [], "values": [], "message": "Нет данных"}
+        if len(items) > MAX_GRANULES:
+            raise ValueError(
+                f"Слишком много снимков ({len(items)}, предел {MAX_GRANULES}). Сократите период или зону."
+            )
 
         dates, values = [], []
+        cached = sum(1 for it in items if is_cached(it, self.var_name))
+        started = time.monotonic()
+        swaths = read_swaths(items, self.asset_key, self.var_name)
+        observe_run(len(items), len(items) - cached, cached, time.monotonic() - started)
 
-        for item in items:
-            if self.asset_key not in item.assets:
-                continue
-                
+        for item, (lon_arr, lat_arr, val_arr) in swaths:
             item_date = item.properties.get("datetime").split("T")[0]
             
             try:
-                lon_arr, lat_arr, val_arr = read_swath(item, self.asset_key, self.var_name)
                 if point:
                     # Точечная выборка (Nearest Neighbor)
                     lat, lng = point
@@ -115,23 +118,39 @@ class PollutionAnalyzer:
             "values": final_values
         }
 
+    def _search_bbox(self, bbox, point):
+        return bbox if bbox else [point[1]-0.5, point[0]-0.5, point[1]+0.5, point[0]+0.5]
+
+    def _items(self, date_from, date_to, bbox, point):
+        found = search_s5p(self.product, self._search_bbox(bbox, point), date_from, date_to)
+        found = [it for it in found if self.asset_key in it.assets]
+        return sorted(found, key=lambda x: x.properties.get("datetime"))
+
+    def estimate(self, date_from, date_to, bbox=None, point=None):
+        search_bbox = self._search_bbox(bbox, point)
+        searched = search_is_cached(self.product, search_bbox, date_from, date_to)
+        items = self._items(date_from, date_to, bbox, point)
+        result = estimate_seconds(items, self.var_name, searched)
+        result["limit"] = MAX_GRANULES
+        return result
+
     def plot_chart(self, data_dict, save_path=None):
         """Отрисовывает или сохраняет диаграмму"""
         if not data_dict.get("dates"):
             print("Нет данных для построения графика.")
             return
 
-        plt.figure(figsize=(10, 5))
-        plt.plot(data_dict["dates"], data_dict["values"], marker='o', color='#e53935', linestyle='-', linewidth=2)
+        fig = Figure(figsize=(10, 5))
+        ax = fig.add_subplot()
+        ax.plot(data_dict["dates"], data_dict["values"], marker='o', color='#e53935', linestyle='-', linewidth=2)
         
-        plt.title(f"Динамика загрязнения {self.product} ({data_dict['agg_method']})")
-        plt.ylabel(self.unit)
-        plt.grid(True, linestyle='--', alpha=0.7)
-        plt.xticks(rotation=45)
-        plt.tight_layout()
+        ax.set_title(f"{self.label} ({data_dict['agg_method']})")
+        ax.set_ylabel(self.unit)
+        ax.grid(True, linestyle='--', alpha=0.7)
+        ax.tick_params(axis='x', labelrotation=45)
+        fig.tight_layout()
 
         if save_path:
-            plt.savefig(save_path)
-            print(f"Диаграмма сохранена: {save_path}")
-        else:
-            plt.show()
+            fig.savefig(save_path)
+            logger.info("Диаграмма сохранена: %s", save_path)
+        return fig

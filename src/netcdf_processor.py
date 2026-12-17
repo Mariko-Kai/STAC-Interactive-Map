@@ -1,83 +1,119 @@
 import io
-import matplotlib
-matplotlib.use('Agg') # Исправление ошибки Tkinter в многопоточной среде Flask
-import matplotlib.pyplot as plt
-
+import time
 from datetime import datetime, timedelta
 
-from s5p import S5P_COLLECTION, get_product, open_catalog, prefer_nrti, read_swath
+import numpy as np
+from matplotlib.colors import Normalize
+from matplotlib.figure import Figure
 
-def generate_netcdf_overlay(date_str, product, bbox, collection=S5P_COLLECTION):
-    """Универсальный рендерер для NetCDF-коллекций (Sentinel-5P и др.)
-    
-    Args:
-        date_str: Желаемая дата (YYYY-MM-DD)
-        product: Тип продукта (например L2__NO2___)
-        bbox: Bounding box [west, south, east, north]
-        collection: ID коллекции в STAC каталоге
-    
-    Returns:
-        (BytesIO, None) при успехе или (None, error_message) при ошибке
-    """
-    # Search for the specific item in a +-7 days window
-    target_date = datetime.strptime(date_str, "%Y-%m-%d")
-    start_date = (target_date - timedelta(days=7)).strftime("%Y-%m-%d")
-    end_date = (target_date + timedelta(days=7)).strftime("%Y-%m-%d")
-    
-    catalog = open_catalog()
-    
-    query_params = {}
-    if collection == S5P_COLLECTION and product:
-        query_params = {"s5p:product_type": {"eq": product}}
-    
-    search = catalog.search(
-        collections=[collection],
-        bbox=bbox,
-        datetime=f"{start_date}T00:00:00Z/{end_date}T23:59:59Z",
-        query=query_params if query_params else None
-    )
-    
-    items = prefer_nrti(list(search.items()))
+from s5p import (
+    estimate_seconds,
+    get_product,
+    is_cached,
+    observe_run,
+    read_swaths,
+    search_is_cached,
+    search_s5p,
+)
+
+SEARCH_WINDOW_DAYS = 7
+OUTPUT_WIDTH = 1024
+MAX_OUTPUT_HEIGHT = 2048
+MAX_LAT = 85.05
+
+
+def mercator_y(lat):
+    lat = np.clip(lat, -MAX_LAT, MAX_LAT)
+    return np.degrees(np.log(np.tan(np.pi / 4 + np.radians(lat) / 2)))
+
+
+def _item_date(item):
+    return item.properties["datetime"][:10]
+
+
+def _window(date_str):
+    target = datetime.strptime(date_str, "%Y-%m-%d")
+    start = (target - timedelta(days=SEARCH_WINDOW_DAYS)).strftime("%Y-%m-%d")
+    end = (target + timedelta(days=SEARCH_WINDOW_DAYS)).strftime("%Y-%m-%d")
+    return target, start, end
+
+
+def day_items(date_str, product, bbox):
+    target, start, end = _window(date_str)
+    items = search_s5p(product, bbox, start, end)
     if not items:
-        return None, "No data found for this date range and region."
-        
-    # Find closest item
-    def time_diff(item):
-        item_time = datetime.strptime(item.properties["datetime"].split("T")[0], "%Y-%m-%d")
-        return abs((item_time - target_date).days)
-        
-    items.sort(key=time_diff)
-    item = items[0]
-    
+        return None, []
+    best = min(
+        {_item_date(it) for it in items},
+        key=lambda d: (abs((datetime.strptime(d, "%Y-%m-%d") - target).days), d),
+    )
+    return best, [it for it in items if _item_date(it) == best]
+
+
+def estimate_overlay(date_str, product, bbox):
+    _, start, end = _window(date_str)
+    searched = search_is_cached(product, bbox, start, end)
+    day, items = day_items(date_str, product, bbox)
+    result = estimate_seconds(items, get_product(product)["variable"], searched)
+    result["date"] = day
+    return result
+
+
+def _rows_in_bbox(lon, lat, bbox, margin=1.0):
+    west, south, east, north = bbox
+    inside = (
+        (lon >= west - margin) & (lon <= east + margin) &
+        (lat >= south - margin) & (lat <= north + margin)
+    )
+    rows = np.flatnonzero(inside.any(axis=1))
+    if rows.size == 0:
+        return None
+    return slice(max(rows[0] - 1, 0), rows[-1] + 2)
+
+
+def _output_size(bbox):
+    west, south, east, north = bbox
+    aspect = (mercator_y(north) - mercator_y(south)) / max(east - west, 1e-9)
+    height = int(round(OUTPUT_WIDTH * aspect))
+    return OUTPUT_WIDTH, max(64, min(height, MAX_OUTPUT_HEIGHT))
+
+
+def render_png(swaths, bbox, product_info):
+    width, height = _output_size(bbox)
+    fig = Figure(figsize=(width / 100, height / 100), dpi=100)
+    fig.patch.set_alpha(0.0)
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_axis_off()
+    ax.set_xlim(bbox[0], bbox[2])
+    ax.set_ylim(mercator_y(bbox[1]), mercator_y(bbox[3]))
+    norm = Normalize(*product_info["range"], clip=True)
+    drawn = 0
+    for lon, lat, values in swaths:
+        rows = _rows_in_bbox(lon, lat, bbox)
+        if rows is None:
+            continue
+        ax.pcolormesh(
+            lon[rows], mercator_y(lat[rows]), np.ma.masked_invalid(values[rows]),
+            cmap=product_info["cmap"], norm=norm, shading="auto",
+        )
+        drawn += 1
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", transparent=True)
+    buf.seek(0)
+    return buf, drawn
+
+
+def render_overlay(date_str, product, bbox):
     product_info = get_product(product)
-    asset_key = product_info["asset"]
-    
-    if asset_key not in item.assets:
-        return None, f"Asset '{asset_key}' not found in item. Available: {list(item.assets.keys())}"
-        
-    try:
-        # We need to grid it or plot it as a scatter/pcolormesh because Sentinel-5P is swath data
-        # To generate an image overlay, the simplest way is to plot it using matplotlib without axes
-        lon, lat, val = read_swath(item, asset_key, product_info["variable"])
-        
-        # Create a matplotlib figure to render the swath data into an image
-        fig, ax = plt.subplots(figsize=(8, 8), dpi=100)
-        fig.patch.set_alpha(0.0)
-        ax.axis('off')
-        
-        # Set the limits to the requested BBOX (west, south, east, north)
-        ax.set_xlim(bbox[0], bbox[2])
-        ax.set_ylim(bbox[1], bbox[3])
-        
-        ax.pcolormesh(lon, lat, val, cmap=product_info["cmap"], shading='auto', alpha=0.6)
-        
-        # Save to PNG in memory
-        buf = io.BytesIO()
-        plt.savefig(buf, format='png', bbox_inches='tight', pad_inches=0, transparent=True)
-        plt.close(fig)
-        buf.seek(0)
-        
-        return buf, None
-            
-    except Exception as e:
-        return None, str(e)
+    day, items = day_items(date_str, product, bbox)
+    started = time.monotonic()
+    if not items:
+        return None, None, "Нет данных Sentinel-5P за ±7 дней для этой области."
+    items = [it for it in items if product_info["asset"] in it.assets]
+    cached = sum(1 for it in items if is_cached(it, product_info["variable"]))
+    read = read_swaths(items, product_info["asset"], product_info["variable"])
+    if not read:
+        return None, None, "Не удалось прочитать данные Sentinel-5P."
+    buf, drawn = render_png([swath for _, swath in read], bbox, product_info)
+    observe_run(len(items), len(items) - cached, cached, time.monotonic() - started)
+    return buf, {"date": day, "granules": drawn}, None

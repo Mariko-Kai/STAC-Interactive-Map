@@ -4,6 +4,9 @@
 """
 from urllib.parse import quote, unquote
 
+from matplotlib import colormaps
+from matplotlib.colors import to_hex
+
 from s5p import S5P_COLLECTION, S5P_PRODUCTS
 
 # render_type:
@@ -22,6 +25,17 @@ CATEGORIES = [
 
 PC_GAMMA_S2 = "color_formula=Gamma RGB 3.7 Saturation 1.5 Sigmoidal RGB 15 0.35"
 PC_GAMMA_LANDSAT = "color_formula=gamma RGB 2.7, saturation 1.5, sigmoidal RGB 15 0.55"
+
+
+def legend(product, stops=7):
+    cmap = colormaps[product["cmap"]]
+    low, high = product["range"]
+    return {
+        "colors": [to_hex(cmap(i / (stops - 1))) for i in range(stops)],
+        "min": low,
+        "max": high,
+        "unit": product["unit"],
+    }
 
 
 def pc_params(options):
@@ -204,7 +218,14 @@ COLLECTIONS = [
         "custom_channels": False,
         "min_zoom": 0,
         "presets": {
-            key: {"name": p["name"], "description": p["description"], "product": key, "unit": p["unit"], "min_zoom": 0}
+            key: {
+                "name": p["name"],
+                "description": p["description"],
+                "product": key,
+                "unit": p["unit"],
+                "min_zoom": 0,
+                "legend": legend(p),
+            }
             for key, p in S5P_PRODUCTS.items()
         },
     },
@@ -466,3 +487,7 @@ def get_catalog():
             for c in COLLECTIONS
         ],
     }
+
+
+def find_collection(collection_id):
+    return next((c for c in COLLECTIONS if c["id"] == collection_id), None)
